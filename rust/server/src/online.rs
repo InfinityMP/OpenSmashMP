@@ -156,8 +156,7 @@ impl Online {
             Event::Left(ip) => self.players.left(ip),
             Event::PlaysOn(ip, port) => {
                 let Some(pid) = self.players.pid_at(ip) else { return };
-                // TODO: the NEX server has no way to be told yet (asked for), so it gives others a wrong port.
-                debug!(pid, port, "plays on");
+                self.nex.service().plays_on(pid, port);
             }
         }
     }

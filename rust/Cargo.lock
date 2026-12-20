@@ -329,7 +329,7 @@ dependencies = [
 [[package]]
 name = "gateway"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=d489ce9bb85647b9868c3beaae5d4b9551fab1f6#d489ce9bb85647b9868c3beaae5d4b9551fab1f6"
+source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=5a996f66dffc038352562a42e7ff896ad9a71edd#5a996f66dffc038352562a42e7ff896ad9a71edd"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -619,7 +619,7 @@ dependencies = [
 [[package]]
 name = "nex"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=d489ce9bb85647b9868c3beaae5d4b9551fab1f6#d489ce9bb85647b9868c3beaae5d4b9551fab1f6"
+source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=5a996f66dffc038352562a42e7ff896ad9a71edd#5a996f66dffc038352562a42e7ff896ad9a71edd"
 dependencies = [
  "base64",
  "gateway",
@@ -738,7 +738,7 @@ dependencies = [
 [[package]]
 name = "product"
 version = "0.1.1"
-source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=d489ce9bb85647b9868c3beaae5d4b9551fab1f6#d489ce9bb85647b9868c3beaae5d4b9551fab1f6"
+source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=5a996f66dffc038352562a42e7ff896ad9a71edd#5a996f66dffc038352562a42e7ff896ad9a71edd"
 
 [[package]]
 name = "quote"
@@ -1073,7 +1073,7 @@ dependencies = [
 [[package]]
 name = "ticket"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=d489ce9bb85647b9868c3beaae5d4b9551fab1f6#d489ce9bb85647b9868c3beaae5d4b9551fab1f6"
+source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=5a996f66dffc038352562a42e7ff896ad9a71edd#5a996f66dffc038352562a42e7ff896ad9a71edd"
 dependencies = [
  "base64",
  "ed25519-dalek",

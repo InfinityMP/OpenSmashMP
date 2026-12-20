@@ -9,8 +9,8 @@ port of *Super Smash Bros. Ultimate*: a lobby and relay for its netplay, and a g
 
 > Status: early work. The server is being written in Rust, in `rust/`. Its reference is the last public version of
 > OpenSmash's own server, from 18 November 2026, which is kept here in Python. The lobby, relay, results and Online mode
-> are written and tested with simulated players; they have not been tried with the real game yet. Two things are still
-> missing for real Online matches (see "What is missing"). There is no public Infinity server for this game yet.
+> are written and tested with simulated players; they have not been tried with the real game yet. There is no public
+> Infinity server for this game yet.
 
 ## Credits
 
@@ -76,13 +76,11 @@ their rooms. What is Smash's own is here: `rust/server/src/online.rs` (the game'
 `rust/server/src/services.rs` (the calls only Smash makes) and `rust/lobby/src/online.rs` (the NAT check, and the packets
 between players of one match).
 
-What is missing, in NobodyPlaysLonelyNow:
+An arena's game puts its password in what it says of the arena. This server blanks it in what players who are not in the
+arena are sent.
 
-- telling it the port a game plays on, which Smash does not say itself. Until then a match does not connect;
-- an answer to the keep-alive Smash sends, of a type of its own. Until then that message ends the connection.
-
-`tools/nex/against.py` tries all this on a running server, with the reference's simulated players, and names both until
-they are there. Its header says how to run it.
+`tools/nex/against.py` tries all this on a running server, with the reference's simulated players. Its header says how to
+run it.
 
 ## The reference (Python)
 

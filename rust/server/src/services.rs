@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nex::rmc::Error;
 use nex::stream::{Reader, Writer};
-use nex::{Context, Extension, Outcome};
+use nex::{Context, Extension, MatchmakeSession, Outcome};
 use opensmashmp_rules::{Conduct, Results};
 use tracing::{error, info, warn};
 
@@ -27,6 +27,9 @@ const DATA_STORE_UNREAD: &[u32] =
 const POWER: usize = 25;
 /// Where a match's conduct record says what its player did.
 const CONDUCT_AT: usize = 52;
+/// An arena's game mode, and where its game puts the arena's password in what it says of it: 8 characters and their end.
+const ARENA: u32 = 7;
+const PASSWORD_AT: std::ops::Range<usize> = 180..189;
 
 pub struct Services {
     players: Arc<Players>,
@@ -99,6 +102,13 @@ impl Services {
 }
 
 impl Extension for Services {
+    /// Players who only look at an arena must not be sent its password.
+    fn shown(&self, room: &mut MatchmakeSession) {
+        if room.game_mode == ARENA {
+            room.application_data.get_mut(PASSWORD_AT).into_iter().for_each(|p| p.fill(0));
+        }
+    }
+
     fn call(&self, cx: &Context, protocol: u16, method: u32, body: &[u8]) -> Option<Outcome> {
         Some(match (protocol, method) {
             // Asked with the kind of play (1 Quickplay, 7 arenas) before it looks for players; 0 lets it go on.
@@ -164,6 +174,21 @@ mod tests {
         assert_eq!(s.call(&cx, 115, 8, &[]), Some(Outcome::Error(NO_OBJECT)));
         assert_eq!(s.call(&cx, 115, 82, &hex("000100000007")), Some(Outcome::Error(Error::INVALID_ARGUMENT)));
         assert_eq!(s.call(&cx, 201, 1, &[]), None);
+    }
+
+    #[test]
+    fn an_arenas_password_is_not_shown() {
+        let s = Services::new(Arc::default(), Arc::new(Mutex::new(Results::in_memory().unwrap())));
+        let shown = |game_mode, length| {
+            let mut room = MatchmakeSession { game_mode, application_data: vec![1; length], ..Default::default() };
+            s.shown(&mut room);
+            room.application_data
+        };
+        let mut blanked = vec![1; 414];
+        blanked[180..189].fill(0);
+        assert_eq!(shown(7, 414), blanked);
+        assert_eq!(shown(1, 414), [1; 414]);
+        assert_eq!(shown(7, 185), [1; 185]);
     }
 
     #[test]

@@ -87,8 +87,8 @@ impl Lobby {
             let answer = Out::new(c.version, DATA).u32(to).u32(ip).u16(from).u16(sport);
             let answer = answer.u32(kind).u32(sport.into()).u32(ip).u32(0).done();
             self.to(ip, answer);
-        } else if to == GATEWAY && dport == KEEPALIVE && body.starts_with(&PIA) && c.plays_on != Some(sport) {
-            c.plays_on = Some(sport);
+        } else if to == GATEWAY && dport == KEEPALIVE && body.starts_with(&PIA) {
+            // (every time: the game server forgets it when the game signs in again)
             self.events.push(Event::PlaysOn(ip, sport));
         }
     }

@@ -987,10 +987,10 @@ fn two_the_game_server_put_together() {
         assert_eq!(n.all(to, DATA), if carried { vec![p] } else { vec![] });
     }
     for _ in 0..2 {
-        n.send(&a, datagram(&a, GATEWAY, 5555, 33335, &PIA)); // (said once)
+        n.send(&a, datagram(&a, GATEWAY, 5555, 33335, &PIA));
     }
     n.send(&b, datagram(&b, GATEWAY, 5555, 33335, b"else"));
-    assert_eq!(n.lobby.take_events(), [Event::PlaysOn(a.ip, 5555)]);
+    assert_eq!(n.lobby.take_events(), [Event::PlaysOn(a.ip, 5555); 2]);
     let seat = |g: &Game, host: [u8; 4]| n.lobby.seat(g.ip, host.into());
     let (here, there) = (seat(&a, [127, 0, 0, 1]).unwrap(), seat(&b, [127, 0, 0, 1]).unwrap());
     assert_eq!((here.account.as_str(), here.name.as_str(), &here.partition), ("id1", "P1", &there.partition));

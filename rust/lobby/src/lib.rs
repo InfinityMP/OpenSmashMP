@@ -223,8 +223,6 @@ struct Client {
     ended: Option<Ended>,
     /// The player of its last rollback match.
     rb_peer: Option<u32>,
-    /// The port its game talks to the others from, in the game's own Online mode.
-    plays_on: Option<u16>,
     packets: Bucket,
     bytes: Bucket,
     joins: Bucket,
@@ -673,7 +671,6 @@ impl Lobby {
             matched: None,
             ended: None,
             rb_peer: None,
-            plays_on: None,
             packets: Bucket::new(self.o.packet_rate, self.o.packet_rate * 2.0, now),
             bytes: Bucket::new(self.o.byte_rate, self.o.byte_rate * 2.0, now),
             joins: Bucket::new(2.0, 8.0, now),
