@@ -63,6 +63,11 @@ impl Server {
         Ok(Server { udp, tcp, lobby, online, status, pages })
     }
 
+    /// What the lobby counts, and the game's Online mode.
+    pub fn watch(&self) -> (watch::Receiver<Status>, Arc<Online>) {
+        (self.status.subscribe(), self.online.clone())
+    }
+
     pub fn at(&self) -> SocketAddr {
         self.udp.local_addr().expect("a bound socket")
     }
@@ -191,7 +196,7 @@ async fn is_nex(stream: &TcpStream) -> io::Result<bool> {
     }
 }
 
-async fn http(stream: TcpStream, from: SocketAddr, pages: Router) {
+pub async fn http(stream: TcpStream, from: SocketAddr, pages: Router) {
     let pages = pages.layer(axum::Extension(pages::From(from.ip())));
     let mut http = hyper::server::conn::http1::Builder::new();
     http.keep_alive(false).timer(TokioTimer::new()).header_read_timeout(PREFACE_TIME).max_buf_size(16 * 1024);

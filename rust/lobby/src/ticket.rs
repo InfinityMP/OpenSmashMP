@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Lobby tickets: who a player is, signed with a secret this lobby shares with whoever signs players in. Nothing on
-//! Infinity issues them yet: deciding which service signs them is still open.
+//! Lobby tickets: who a player is, signed with a secret only this server holds. It issues them itself, for an Infinity
+//! identity token (the server's `signin.rs`).
 //!
 //! `<account id>|<name>|<expiry, unix seconds>[|<issued>[|...]].<HMAC-SHA256 of all before the last '.', lower-case hex>`
 //!

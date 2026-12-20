@@ -82,6 +82,27 @@ arena are sent.
 `tools/nex/against.py` tries all this on a running server, with the reference's simulated players. Its header says how to
 run it.
 
+### Signing in with an Infinity account
+
+With `--signin-bind 127.0.0.1:39422 --audience https://<this server>`, the server signs players in itself:
+`POST /signin/v1/ticket` with `Authorization: Bearer <identity token>` answers `{"ticket", "expires", "name"}`, a lobby
+ticket for the token's account under its gamertag (`--ticket-minutes`, 10 by default). The token must be addressed to
+this server and signed by the Identity Provider (`--identity`, `https://id.infinitymp.dev` by default, and any
+`--also-issuer`), whose public keys come from its `GET /identity/v1/keys`. A player is kept under their account id, not
+their gamertag. Requests are limited per account and per address.
+
+That listener takes identity tokens, so it only listens on this machine: an HTTPS front sends it the requests, and its
+`CF-Connecting-IP` (or `X-Forwarded-For`) names the caller. The lobby's public port does not answer there. The ticket
+secret is used only by this server, and never leaves it.
+
+### Listing at a Beholder
+
+With `--beholder https://<beholder> --endpoint https://<this server>`, the server announces itself as game
+`opensmashmp` every 30 seconds, signed with its own key (`--beholder-key`, made beside the results the first time). The
+listing's id is logged at start. The announcement carries the players in the lobby and, in `meta`, `rooms`, `playing`
+and `lobbyPort` (the UDP and TCP port the game plays on, at the host of `--endpoint`). `--name`, `--region` and
+`--capacity` say the rest.
+
 ## The reference (Python)
 
 | Path | What it is |

@@ -3,14 +3,17 @@
 //! The OpenSmashMP server: the lobby and relay on a UDP port; on the same TCP port the game's own Online mode, and the
 //! players' results over HTTP.
 
+mod beholder;
 mod net;
 mod online;
 mod pages;
 mod services;
+mod signin;
 
-use std::net::IpAddr;
-use std::path::PathBuf;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use opensmashmp_lobby::{ticket, Options};
 use opensmashmp_rules::Results;
@@ -28,6 +31,22 @@ opensmashmp --ticket-secret-file FILE [options]
   --min-client-level N       the lowest online level of a game let in (default 2: OpenSmash 0.6.3's)
   --per-address N            players at most from one internet address (default 8)
 
+Signing in with an Infinity account (off without --signin-bind):
+  --signin-bind ADDRESS:PORT where POST /signin/v1/ticket turns an identity token into a lobby ticket: on this
+                             machine only, behind an HTTPS front (e.g. 127.0.0.1:39422)
+  --audience URL             this server as identity tokens address it (required with --signin-bind)
+  --identity URL             the Identity Provider (default https://id.infinitymp.dev)
+  --also-issuer URL          another public URL of the same Identity Provider (may be given more than once)
+  --ticket-minutes N         how long a lobby ticket lasts (default 10)
+
+Listing at a Beholder (off without --beholder):
+  --beholder URL             the Beholder (e.g. https://beholder.anarqz.dev)
+  --endpoint URL             what players reach: https://host, the host the game plays on (required with --beholder)
+  --name TEXT                the server's name there (default OpenSmashMP)
+  --region TEXT              its region there (default none)
+  --capacity N               players at most, as listed (default 1000)
+  --beholder-key FILE        the listing's key, made the first time (default beholder.key beside --db)
+
 RUST_LOG sets what is logged (default info).";
 
 struct Settings {
@@ -35,6 +54,26 @@ struct Settings {
     port: u16,
     db: PathBuf,
     lobby: Options,
+    signin: Option<SocketAddr>,
+    audience: Option<String>,
+    identity: String,
+    also: Vec<String>,
+    ticket_minutes: u64,
+    beholder: Option<String>,
+    endpoint: Option<String>,
+    name: String,
+    region: String,
+    capacity: u32,
+    beholder_key: Option<PathBuf>,
+}
+
+/// A URL a setting takes: https, or http on this machine (tests).
+fn url(name: &str, value: &str) -> Result<String, String> {
+    let ok = value.starts_with("https://") || value.starts_with("http://127.0.0.1") || value.starts_with("http://localhost");
+    if !ok || value.contains(char::is_whitespace) {
+        return Err(format!("{name}: an https:// URL, not {value}"));
+    }
+    Ok(value.trim_end_matches('/').to_string())
 }
 
 fn read<T: std::str::FromStr>(name: &str, value: &str) -> Result<T, String> {
@@ -55,8 +94,23 @@ fn secret(file: &str) -> Result<Vec<u8>, String> {
 
 fn settings(args: impl IntoIterator<Item = String>) -> Result<Settings, String> {
     let mut key = None;
-    let mut s =
-        Settings { bind: [0, 0, 0, 0].into(), port: 39421, db: "opensmashmp.db".into(), lobby: Options::new(Vec::new()) };
+    let mut s = Settings {
+        bind: [0, 0, 0, 0].into(),
+        port: 39421,
+        db: "opensmashmp.db".into(),
+        lobby: Options::new(Vec::new()),
+        signin: None,
+        audience: None,
+        identity: "https://id.infinitymp.dev".into(),
+        also: Vec::new(),
+        ticket_minutes: 10,
+        beholder: None,
+        endpoint: None,
+        name: "OpenSmashMP".into(),
+        region: String::new(),
+        capacity: 1000,
+        beholder_key: None,
+    };
     let mut args = args.into_iter();
     while let Some(name) = args.next() {
         let value = args.next().ok_or_else(|| format!("{name}: its value is missing"))?;
@@ -67,10 +121,30 @@ fn settings(args: impl IntoIterator<Item = String>) -> Result<Settings, String> 
             "--db" => s.db = value.into(),
             "--min-client-level" => s.lobby.min_client_level = read(&name, &value)?,
             "--per-address" => s.lobby.per_host = read(&name, &value)?,
+            "--signin-bind" => s.signin = Some(read(&name, &value)?),
+            "--audience" => s.audience = Some(url(&name, &value)?),
+            "--identity" => s.identity = url(&name, &value)?,
+            "--also-issuer" => s.also.push(url(&name, &value)?),
+            "--ticket-minutes" => s.ticket_minutes = read(&name, &value)?,
+            "--beholder" => s.beholder = Some(url(&name, &value)?),
+            "--endpoint" => s.endpoint = Some(url(&name, &value)?),
+            "--name" => s.name = value,
+            "--region" => s.region = value,
+            "--capacity" => s.capacity = read(&name, &value)?,
+            "--beholder-key" => s.beholder_key = Some(value.into()),
             _ => return Err(format!("{name}: no such option (--help lists them)")),
         }
     }
     s.lobby.secret = key.ok_or("--ticket-secret-file is required: only signed-in players can join")?;
+    if s.signin.is_some() && s.audience.is_none() {
+        return Err("--signin-bind needs --audience: tokens addressed to this server".into());
+    }
+    if !(1..=60).contains(&s.ticket_minutes) {
+        return Err("--ticket-minutes: from 1 to 60".into());
+    }
+    if s.beholder.is_some() && s.endpoint.is_none() {
+        return Err("--beholder needs --endpoint: what players reach".into());
+    }
     Ok(s)
 }
 
@@ -95,11 +169,47 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), String> {
     let s = settings(std::env::args().skip(1))?;
+    let secret = s.lobby.secret.clone();
     let results = Results::open(&s.db).map_err(|e| format!("cannot open {}: {e}", s.db.display()))?;
     let server = net::Server::bind(s.bind, s.port, s.lobby, results)
         .await
         .map_err(|e| format!("cannot listen on {} port {}: {e}", s.bind, s.port))?;
     tracing::info!(at = %server.at(), db = %s.db.display(), "lobby open (UDP), Online mode, results and status (TCP)");
+    let mut beside = tokio::task::JoinSet::new();
+    if let (Some(at), Some(audience)) = (s.signin, s.audience.clone()) {
+        let tcp = signin::listen(at).await.map_err(|e| format!("cannot listen for sign-ins on {at}: {e}"))?;
+        let identity = Arc::new(signin::Identity::new(signin::Settings {
+            identity: s.identity.clone(),
+            also: s.also.clone(),
+            audience: audience.clone(),
+            ticket_secs: s.ticket_minutes * 60,
+        }));
+        match identity.refresh().await {
+            Ok(keys) => tracing::info!(identity = s.identity, keys, "the Identity Provider's keys"),
+            Err(e) => tracing::warn!("the Identity Provider's keys: {e} (asked again when a player signs in)"),
+        }
+        tracing::info!(%at, audience, "sign-in open (HTTP, this machine only): POST /signin/v1/ticket");
+        beside.spawn(signin::serve(tcp, signin::router(identity, secret)));
+    }
+    if let (Some(url), Some(endpoint)) = (s.beholder.clone(), s.endpoint.clone()) {
+        let beside_db = || s.db.parent().unwrap_or(Path::new("")).join("beholder.key");
+        let key = s.beholder_key.clone().unwrap_or_else(beside_db);
+        let listing = beholder::Listing::open(
+            &key,
+            beholder::Settings {
+                url,
+                name: s.name.clone(),
+                region: s.region.clone(),
+                endpoint,
+                identity: s.identity.clone(),
+                capacity: s.capacity,
+                port: server.at().port(),
+            },
+        )?;
+        tracing::info!(id = listing.id(), key = %key.display(), "listed at the Beholder every 30 s");
+        let (status, online) = server.watch();
+        beside.spawn(listing.keep(status, online));
+    }
     tokio::select! {
         () = server.run() => {}
         () = stopped() => tracing::info!("stopped"),

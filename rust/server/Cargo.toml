@@ -22,3 +22,9 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 serde_json = "1"
 socket2 = "0.5"
+# NobodyPlaysLonelyNow's identity tokens (AGPL-3.0-or-later with additional terms): signing in with an Infinity account
+identity-token = { git = "https://github.com/InfinityMP/NobodyPlaysLonelyNow", rev = "5a996f66dffc038352562a42e7ff896ad9a71edd" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ed25519-dalek = "2"
+base64 = "0.22"
+getrandom = "0.2"
