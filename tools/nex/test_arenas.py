@@ -69,6 +69,10 @@ class Arenas(Case):
         a, b = self.player(2, "Alpha"), self.player(3, "Bravo")
         gid, code, _ = self.arena(a)
         self.assertEqual(self.ok(call(b, 109, 56, text(code.lower()))).u32(), gid)
+        wrapped = text(code) + bytes(8)   # (as the real game sends it: a structure)
+        self.assertEqual(self.ok(call(b, 109, 56, b"\0" + len(wrapped).to_bytes(4, "little") + wrapped)).u32(), gid)
+        # (then the game asks for that gathering by a list of gids)
+        self.assertEqual(found(call(b, 109, 48, u32s(2, gid, gid + 99))), [gid])
         self.refused(call(b, 109, 56, text("NOPE1")), NO_GATHERING)
         # the arena's last player leaves: the ID names nothing any more
         self.ok(call(a, 50, 1, u32s(gid) + text("")))

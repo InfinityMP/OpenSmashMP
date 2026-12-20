@@ -33,6 +33,7 @@ class Arenas:
         r(109, 56, self.mme_56)
         r(109, 52, self.browse)
         r(109, 51, self.friends)
+        r(109, 48, self.by_gids)
 
     def name(self, conn):
         return self.nex.name(conn)
@@ -76,12 +77,16 @@ class Arenas:
         out.struct(lambda o: (o.string(code), o.datetime(datetime_now())))
         return out.get()
 
-    # 56 (SSBU's own) -> u32: logged; the request's layout is not read yet (an arena ID -> its gathering, it seems).
+    # 56 (SSBU's own): an arena ID -> its gathering (u32). The real game (13.0.5, recorded 2026-12-20) sends a structure
+    # {String arena ID, 8 bytes not read here}; a bare String is read too.
     def mme_56(self, conn, s):
         raw = s.read(s.left())
         gid = 0
         try:
-            text = StreamIn(raw).string()
+            if len(raw) >= 5 and raw[0] == 0 and int.from_bytes(raw[1:5], "little") == len(raw) - 5:
+                text = StreamIn(raw[5:]).string()
+            else:
+                text = StreamIn(raw).string()
             found = self.gid_for(text[:MAX_ID_TEXT], conn.user.get("part"))
             gid = found or 0
         except Exception:   # (another layout: logged below)
@@ -100,6 +105,21 @@ class Arenas:
         s.read(s.left())
         out = StreamOut()
         out.u32(0)
+        return out.get()
+
+    # 48 FindMatchmakeSessionByGatheringId (List<u32> gids) -> List<MatchmakeSession>, as 52 answers: what the game asks
+    # with the gid 56 gave it (Battle Arenas > arena ID; the request recorded from 13.0.5, 2026-12-20). Those the asker
+    # could not join by its build or lobby code are left out, as if they were not there.
+    def by_gids(self, conn, s):
+        gids = s.list(StreamIn.u32)
+        if len(gids) > MAX_FOUND:
+            raise rmc.NexError(rmc.CORE_INVALID_ARGUMENT, f"{len(gids)} gatherings asked")
+        part = conn.user.get("part")
+        found = [ms for ms in (self.mm.sessions.get(g) for g in dict.fromkeys(gids)) if ms is not None and ms.part == part]
+        out = StreamOut()
+        out.u32(len(found))
+        for ms in found:
+            out.write(self.mm.encode_session(ms, private=False))
         return out.get()
 
     # 52: the arenas a search finds - open gatherings of the asker's build and lobby code that fit the criteria and

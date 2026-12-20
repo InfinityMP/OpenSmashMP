@@ -25,7 +25,7 @@ from .prudp import (DATA, F_ACK, F_HAS_SIZE, F_NEED_ACK, F_RELIABLE, FRAGMENT, H
                     decode, decode_lite, encode_lite)
 from .ranked import MAX_CATEGORIES, MAX_RATING, ROUND_LIFETIME, WIN, LOSS
 from .server import ACCESS_KEY, AUTH_PORT, MAX_RESPONSE, SECURE_PORT, Accounts, make_server
-from .streams import StreamIn, StreamOut
+from .streams import StreamIn, StreamOut, datetime_now
 
 
 class Net(selftest.Net):
@@ -351,6 +351,15 @@ class Matchmaking(Case):
         self.assertEqual(len(mine.session_key), 32)
         self.assertEqual((theirs.session_key, theirs.user_password), (b"", ""))
         self.assertEqual(theirs.gid, g.gid)
+
+    def test_a_password_sent_with_its_flag_off_locks_the_session(self):
+        """As the real game creates an arena with a password: the string set, user_password_enabled 0."""
+        for password, locked in (("123", True), ("", False)):
+            ms = Session()
+            ms.user_password = password
+            out = StreamOut()
+            ms.encode(out, datetime_now())
+            self.assertEqual(Session.parse(StreamIn(out.get())).user_password_enabled, locked)
 
     def test_item6_probes_only_within_a_gathering_and_once(self):
         a, b, x = self.player(2, "Alpha"), self.player(3, "Bravo"), self.player(4, "Mallory")

@@ -107,6 +107,9 @@ class Session:
         ms.user_password = m.string()
         ms.refer_gid = m.u32()
         ms.user_password_enabled, ms.system_password_enabled = m.bool(), m.bool()
+        # (the game sends a new arena's password with this flag off: setting it is the server's job. Left off, the list
+        # showed no lock and join_with_param let anyone in: seen with two real 13.0.5 games, 2026-12-20)
+        ms.user_password_enabled = ms.user_password_enabled or bool(ms.user_password)
         ms.codeword = m.string() if not m.eof() else ""
         ms.extra = m.read(m.left())   # (fields of a later revision: sent back as they came)
         return ms
@@ -468,9 +471,9 @@ class Matchmaking:
             if len(ms.participants) + 1 > room(ms):
                 raise rmc.NexError(rmc.RENDEZVOUS_SESSION_FULL, f"gathering {gid} is full")
         if ms.system_password and system_password != ms.system_password:
-            raise rmc.NexError(0x8006000B, "wrong system password")
+            raise rmc.NexError(rmc.RENDEZVOUS_WRONG_SYSTEM_PASSWORD, "wrong system password")
         if ms.user_password_enabled and user_password != ms.user_password:
-            raise rmc.NexError(0x8006000B, "wrong password")
+            raise rmc.NexError(rmc.RENDEZVOUS_WRONG_USER_PASSWORD, "wrong password")
         self.join(conn, ms, extra, message)
         return self.encode_session(ms)
 
