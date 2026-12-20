@@ -1,0 +1,13 @@
+# The game's own rules: what a match report must say, what a match is worth, and the players' results (SQLite).
+[package]
+name = "opensmashmp-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sha2.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# (the version DeluxeKartMP and the NPLN services build, SQLite compiled in)
+rusqlite = { version = "0.32", features = ["bundled"] }

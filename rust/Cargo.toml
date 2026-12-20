@@ -1,0 +1,16 @@
+# The OpenSmashMP server. The Python server in ../tools is its reference and is not run.
+[workspace]
+resolver = "2"
+members = ["lobby", "rules", "server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+opensmashmp-lobby = { path = "lobby" }
+opensmashmp-rules = { path = "rules" }
+hmac = "0.12"
+sha2 = "0.10"
+tracing = "0.1"

@@ -1,0 +1,12 @@
+# The lobby and relay: OpenSmash's netplay protocol "SN", versions 2 and 3, without any socket or clock.
+[package]
+name = "opensmashmp-lobby"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hmac.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+rand = "0.8"

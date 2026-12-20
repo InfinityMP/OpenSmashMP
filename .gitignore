@@ -4,3 +4,7 @@ __pycache__/
 # the server's own data: accounts, ratings, secrets
 state/
 *.secret
+rust/target/
+*.db
+*.db-shm
+*.db-wal

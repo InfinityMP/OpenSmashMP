@@ -7,8 +7,10 @@ port of *Super Smash Bros. Ultimate*: a lobby and relay for its netplay, and a g
 **Almost all of the code here was written by the OpenSmash-Ultimate and WindowSmash authors.** See
 [Credits](#credits).
 
-> Status: early work. The server is the last public version of OpenSmash's own, from 18 November 2026. Infinity
-> support is in development and there is no public Infinity server for this game yet.
+> Status: early work. The server is being written in Rust, in `rust/`. Its reference is the last public version of
+> OpenSmash's own server, from 18 November 2026, which is kept here in Python. The lobby, relay and results are written
+> and tested with simulated players; they have not been tried with the real game yet. There is no public Infinity server
+> for this game yet.
 
 ## Credits
 
@@ -37,7 +39,36 @@ with this server here, not to them.
 The imported files are unmodified up to the commit "Add a README with credits". Everything after it is a change made in
 this repository, listed with its date in `git log`.
 
-## What is in it
+## The server (Rust)
+
+| Path | What it is |
+| --- | --- |
+| `rust/lobby` | The lobby and relay: protocol SN versions 2 and 3, lobby tickets, rooms, matchmaking, rollback messages |
+| `rust/rules` | What a match report must say, what a match is worth, and the players' results in SQLite |
+| `rust/server` | The program, `opensmashmp`: the lobby's UDP port, and HTTP on the same TCP port |
+
+```
+cargo test --manifest-path rust/Cargo.toml
+cargo run --manifest-path rust/Cargo.toml -- --ticket-secret-file lobby.secret --db opensmashmp.db
+```
+
+`--help` lists the options. Only signed-in players can join (see [below](#signed-in-players-only)). All traffic goes
+through the server, so players never learn each other's address.
+
+HTTP pages: `POST /match/played`, `GET /mastery/me`, `GET /mastery.json` and `GET /status.json`. The results are in four
+tables, described in `rust/rules/src/results.rs`: `matches`, `results` (one row for each player of a match), `totals`
+and `accounts`.
+
+What the Python server has and this one does not:
+
+- **The game's own Online mode** (Quickplay and Battle Arenas), with its ratings and GSP leaderboard. It needs a NEX game
+  server, which is to come from [NobodyPlaysLonelyNow](https://github.com/InfinityMP/NobodyPlaysLonelyNow). Until then
+  players meet in Local Wireless rooms, which give no points.
+- Direct connections between players, on purpose.
+- Protocol SU, for ssbu-recomp's games: it has no place for a ticket.
+- The ban list. Bans are to come from the accounts service.
+
+## The reference (Python)
 
 | Path | What it is |
 | --- | --- |
@@ -50,9 +81,9 @@ this repository, listed with its date in `git log`.
 
 The scripts in `tools/deploy/` name OpenSmash's servers and repository. Do not run them as they are.
 
-## Running it
+### Running it
 
-Python 3.8 or later, with no other packages.
+OpenSmashMP does not run this server; it is here to compare with. Python 3.8 or later, with no other packages.
 
 ```
 python tools/ssbu_online_lobby.py --port 39421 --state state
