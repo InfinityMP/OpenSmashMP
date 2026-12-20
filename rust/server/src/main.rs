@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // After OpenSmash-Ultimate's server (../../../tools/ssbu_online_lobby.py); its authors are in README.md.
-//! The OpenSmashMP server: the lobby and relay on a UDP port, and the players' results over HTTP on the same TCP port.
+//! The OpenSmashMP server: the lobby and relay on a UDP port; on the same TCP port the game's own Online mode, and the
+//! players' results over HTTP.
 
 mod net;
+mod online;
 mod pages;
+mod services;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -12,7 +15,9 @@ use std::process::ExitCode;
 use opensmashmp_lobby::{ticket, Options};
 use opensmashmp_rules::Results;
 
-const HELP: &str = "The OpenSmashMP server: a lobby, relay and results for OpenSmash-Ultimate.
+const HELP: &str = "The OpenSmashMP server: a lobby, relay, Online mode and results for OpenSmash-Ultimate.
+Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow
+GNU AGPL, version 3 or later. Source: https://github.com/InfinityMP/OpenSmashMP
 
 opensmashmp --ticket-secret-file FILE [options]
 
@@ -92,7 +97,7 @@ async fn run() -> Result<(), String> {
     let server = net::Server::bind(s.bind, s.port, s.lobby, results)
         .await
         .map_err(|e| format!("cannot listen on {} port {}: {e}", s.bind, s.port))?;
-    tracing::info!(at = %server.at(), db = %s.db.display(), "lobby open (UDP), results and status (TCP)");
+    tracing::info!(at = %server.at(), db = %s.db.display(), "lobby open (UDP), Online mode, results and status (TCP)");
     tokio::select! {
         () = server.run() => {}
         () = stopped() => tracing::info!("stopped"),

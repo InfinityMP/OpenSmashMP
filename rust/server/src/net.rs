@@ -16,12 +16,11 @@ use opensmashmp_rules::Results;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{watch, Semaphore};
 use tokio::time::{interval, timeout, MissedTickBehavior};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
+use crate::online::{locked, Online, PREFACE};
 use crate::pages;
 
-/// What a game's Online stream starts with.
-const NEX_PREFACE: &[u8; 8] = b"SSBUNEX1";
 /// An HTTP request and its answer, in all; how many at once, and from one address.
 const REQUEST_TIME: Duration = Duration::from_secs(10);
 const PREFACE_TIME: Duration = Duration::from_secs(5);
@@ -33,7 +32,8 @@ const SOCKET_BUFFER: usize = 4 << 20;
 pub struct Server {
     udp: UdpSocket,
     tcp: TcpListener,
-    lobby: Lobby,
+    lobby: Arc<Mutex<Lobby>>,
+    online: Arc<Online>,
     status: watch::Sender<Status>,
     pages: Router,
 }
@@ -48,8 +48,11 @@ impl Server {
         let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
         let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
         let (status, seen) = watch::channel(Status::default());
-        let pages = pages::router(o.secret.clone(), results, seen);
-        Ok(Server { udp, tcp, lobby: Lobby::new(o), status, pages })
+        let (secret, results) = (o.secret.clone(), Arc::new(Mutex::new(results)));
+        let lobby = Arc::new(Mutex::new(Lobby::new(o)));
+        let online = Arc::new(Online::new(lobby.clone(), results.clone()).await?);
+        let pages = pages::router(secret, results, seen, online.clone());
+        Ok(Server { udp, tcp, lobby, online, status, pages })
     }
 
     pub fn at(&self) -> SocketAddr {
@@ -57,33 +60,47 @@ impl Server {
     }
 
     pub async fn run(self) {
-        tokio::join!(datagrams(self.udp, self.lobby, self.status), streams(self.tcp, self.pages));
+        tokio::join!(
+            datagrams(self.udp, self.lobby, self.online.clone(), self.status),
+            streams(self.tcp, self.online, self.pages)
+        );
     }
 }
 
-async fn datagrams(udp: UdpSocket, mut lobby: Lobby, status: watch::Sender<Status>) {
+async fn datagrams(udp: UdpSocket, lobby: Arc<Mutex<Lobby>>, online: Arc<Online>, status: watch::Sender<Status>) {
+    let settled = |lobby: &mut Lobby| {
+        lobby.take_events().into_iter().for_each(|e| online.happened(e));
+        lobby.take_out()
+    };
     let mut sweep = interval(SWEEP);
     sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut buf = vec![0; 65536];
     loop {
-        tokio::select! {
+        let out = tokio::select! {
             biased; // (a flood of packets must not keep players from timing out)
             _ = sweep.tick() => {
+                let mut lobby = locked(&lobby);
                 lobby.sweep(Instant::now());
                 let now = lobby.status();
                 status.send_if_modified(|s| std::mem::replace(s, now) != now);
+                settled(&mut lobby)
             }
             got = udp.recv_from(&mut buf) => match got {
-                Ok((n, from)) => lobby.received(&buf[..n], from, Instant::now()),
+                Ok((n, from)) => {
+                    let mut lobby = locked(&lobby);
+                    lobby.received(&buf[..n], from, Instant::now());
+                    settled(&mut lobby)
+                }
                 // (Windows: an earlier packet went to a game that had closed)
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                 Err(e) => {
                     warn!("UDP: {e}");
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
                 }
             },
-        }
-        for (to, packet) in lobby.take_out() {
+        };
+        for (to, packet) in out {
             if let Err(e) = udp.send_to(&packet, to).await {
                 debug!("to {to}: {e}");
             }
@@ -122,7 +139,7 @@ impl Drop for Place {
     }
 }
 
-async fn streams(tcp: TcpListener, pages: Router) {
+async fn streams(tcp: TcpListener, online: Arc<Online>, pages: Router) {
     let (hosts, room) = (Hosts::default(), Arc::new(Semaphore::new(MAX_REQUESTS)));
     loop {
         let (stream, from) = match tcp.accept().await {
@@ -136,13 +153,12 @@ async fn streams(tcp: TcpListener, pages: Router) {
         let (Some(place), Ok(permit)) = (hosts.enter(from.ip()), room.clone().try_acquire_owned()) else {
             continue; // (closed)
         };
-        let pages = pages.clone();
+        let (online, pages) = (online.clone(), pages.clone());
         tokio::spawn(async move {
-            let _held = (place, permit);
+            let held = (place, permit);
             match timeout(PREFACE_TIME, is_nex(&stream)).await {
                 Ok(Ok(false)) => http(stream, from, pages).await,
-                // The game server for it is NPLN's NEX engine, which is not part of this program yet.
-                Ok(Ok(true)) => info!(%from, "a game asked for its Online mode: this server has none yet"),
+                Ok(Ok(true)) => online.serve(stream, from, PREFACE_TIME, held).await,
                 Ok(Err(_)) | Err(_) => {}
             }
         });
@@ -151,13 +167,13 @@ async fn streams(tcp: TcpListener, pages: Router) {
 
 /// Whether a connection starts as a game's Online stream; what it sent stays unread.
 async fn is_nex(stream: &TcpStream) -> io::Result<bool> {
-    let mut head = [0; NEX_PREFACE.len()];
+    let mut head = [0; PREFACE.len()];
     loop {
         let n = stream.peek(&mut head).await?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if head[..n] != NEX_PREFACE[..n] {
+        if head[..n] != PREFACE[..n] {
             return Ok(false);
         }
         if n == head.len() {
@@ -275,7 +291,9 @@ mod tests {
             last = ask(at, "GET", "/mastery/me", &good, "192.0.2.3", "").await.0;
         }
         assert_eq!(last, 429);
-        assert_eq!(raw(at, &[&NEX_PREFACE[..], &[0; 8]].concat()).await, b""); // (no Online mode: closed)
+        // (nobody of the lobby's is at 10.13.0.2)
+        let stream = [&PREFACE[..], &[10, 13, 0, 2, 0, 1, 0xEA, 0x60, 0x80]].concat();
+        assert_eq!(raw(at, &stream).await, b"");
     }
 
     /// Two games in a room, over the real port.

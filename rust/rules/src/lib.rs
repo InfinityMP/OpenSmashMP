@@ -6,8 +6,10 @@
 //! they are worked out here, by the rules of OpenSmash's runtime/mastery_tag.h and net_mastery_tag.c, so that the points
 //! the game shows after a match are the ones counted.
 
+pub mod online;
 pub mod report;
 pub mod results;
 
+pub use online::Conduct;
 pub use report::{Mode, Report};
 pub use results::{Answer, Points, Results};

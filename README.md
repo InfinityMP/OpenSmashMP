@@ -8,9 +8,9 @@ port of *Super Smash Bros. Ultimate*: a lobby and relay for its netplay, and a g
 [Credits](#credits).
 
 > Status: early work. The server is being written in Rust, in `rust/`. Its reference is the last public version of
-> OpenSmash's own server, from 18 November 2026, which is kept here in Python. The lobby, relay and results are written
-> and tested with simulated players; they have not been tried with the real game yet. There is no public Infinity server
-> for this game yet.
+> OpenSmash's own server, from 18 November 2026, which is kept here in Python. The lobby, relay, results and Online mode
+> are written and tested with simulated players; they have not been tried with the real game yet. Two things are still
+> missing for real Online matches (see "What is missing"). There is no public Infinity server for this game yet.
 
 ## Credits
 
@@ -44,8 +44,8 @@ this repository, listed with its date in `git log`.
 | Path | What it is |
 | --- | --- |
 | `rust/lobby` | The lobby and relay: protocol SN versions 2 and 3, lobby tickets, rooms, matchmaking, rollback messages |
-| `rust/rules` | What a match report must say, what a match is worth, and the players' results in SQLite |
-| `rust/server` | The program, `opensmashmp`: the lobby's UDP port, and HTTP on the same TCP port |
+| `rust/rules` | What a match report must say, what a match is worth, and the players' results and records in SQLite |
+| `rust/server` | The program, `opensmashmp`: the lobby's UDP port, and on the same TCP port the game's Online mode and HTTP |
 
 ```
 cargo test --manifest-path rust/Cargo.toml
@@ -57,16 +57,32 @@ through the server, so players never learn each other's address.
 
 HTTP pages: `POST /match/played`, `GET /mastery/me`, `GET /mastery.json` and `GET /status.json`. The results are in four
 tables, described in `rust/rules/src/results.rs`: `matches`, `results` (one row for each player of a match), `totals`
-and `accounts`.
+and `accounts`. Three more, in `rust/rules/src/online.rs`, are the Online mode's: `players` (the number the game knows an
+account by), `powers` (each fighter's GSP, as the game works it out) and `conduct` (when the game held idling or
+unsporting behaviour against a player).
 
 What the Python server has and this one does not:
 
-- **The game's own Online mode** (Quickplay and Battle Arenas), with its ratings and GSP leaderboard. It needs a NEX game
-  server, which is to come from [NobodyPlaysLonelyNow](https://github.com/InfinityMP/NobodyPlaysLonelyNow). Until then
-  players meet in Local Wireless rooms, which give no points.
+- The Online mode's ratings and its GSP leaderboard.
 - Direct connections between players, on purpose.
 - Protocol SU, for ssbu-recomp's games: it has no place for a ticket.
 - The ban list. Bans are to come from the accounts service.
+
+### The game's own Online mode
+
+Quickplay and Battle Arenas run on the NEX server of
+[NobodyPlaysLonelyNow](https://github.com/InfinityMP/NobodyPlaysLonelyNow), which signs players in, matches them and keeps
+their rooms. What is Smash's own is here: `rust/server/src/online.rs` (the game's streams, and who may play),
+`rust/server/src/services.rs` (the calls only Smash makes) and `rust/lobby/src/online.rs` (the NAT check, and the packets
+between players of one match).
+
+What is missing, in NobodyPlaysLonelyNow:
+
+- telling it the port a game plays on, which Smash does not say itself. Until then a match does not connect;
+- an answer to the keep-alive Smash sends, of a type of its own. Until then that message ends the connection.
+
+`tools/nex/against.py` tries all this on a running server, with the reference's simulated players, and names both until
+they are there. Its header says how to run it.
 
 ## The reference (Python)
 
@@ -153,6 +169,13 @@ python -m nex.selftest
 
 GNU General Public License, version 3 or (at your option) any later version: **GPL-3.0-or-later**, the license of
 OpenSmash-Ultimate. [`LICENSE`](LICENSE) holds its text. Copyright stays with the authors of each commit.
+
+The Rust program `opensmashmp` also contains NobodyPlaysLonelyNow's NEX server, which is under the GNU **Affero** General
+Public License, version 3 or later, with
+[additional terms](https://github.com/InfinityMP/NobodyPlaysLonelyNow/blob/main/ADDITIONAL-TERMS.md). The program as a whole
+is therefore used under the AGPL: whoever runs it for others must offer them its source.
+
+> Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow
 
 This repository has no game code, game files or keys. *Super Smash Bros. Ultimate* and related names belong to their
 respective owners. OpenSmashMP is not affiliated with or endorsed by Nintendo.

@@ -12,13 +12,13 @@ path = "src/main.rs"
 opensmashmp-lobby.workspace = true
 opensmashmp-rules.workspace = true
 tracing.workspace = true
+# NobodyPlaysLonelyNow's NEX server (AGPL-3.0-or-later with additional terms): the game's own Online mode
+nex = { git = "https://github.com/InfinityMP/NobodyPlaysLonelyNow", rev = "d489ce9bb85647b9868c3beaae5d4b9551fab1f6" }
+rusqlite = "0.32"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util"] }
 axum = { version = "0.7", default-features = false }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 serde_json = "1"
 socket2 = "0.5"
-
-[dev-dependencies]
-tokio = { version = "1", features = ["io-util"] }

@@ -15,6 +15,7 @@
 //! Not here, though the reference has it: direct connections between players and all that finds a way through their
 //! routers, ssbu-recomp's protocol SU (it has no place for a ticket), and the ban list (bans are the seat server's).
 
+mod online;
 pub mod ticket;
 pub mod wire;
 
@@ -23,6 +24,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use online::{Event, Seat, Together};
 use tracing::{debug, info};
 use wire::*;
 
@@ -221,6 +223,8 @@ struct Client {
     ended: Option<Ended>,
     /// The player of its last rollback match.
     rb_peer: Option<u32>,
+    /// The port its game talks to the others from, in the game's own Online mode.
+    plays_on: Option<u16>,
     packets: Bucket,
     bytes: Bucket,
     joins: Bucket,
@@ -281,6 +285,8 @@ pub struct Lobby {
     dirty_rooms: BTreeSet<Session>,
     dirty_clients: BTreeSet<u32>,
     out: Vec<(SocketAddr, Vec<u8>)>,
+    events: Vec<Event>,
+    together: Option<Together>,
 }
 
 fn count16(n: usize) -> u16 {
@@ -312,6 +318,8 @@ impl Lobby {
             dirty_rooms: BTreeSet::new(),
             dirty_clients: BTreeSet::new(),
             out: Vec::new(),
+            events: Vec::new(),
+            together: None,
         }
     }
 
@@ -450,6 +458,7 @@ impl Lobby {
         } else {
             self.pending -= 1;
         }
+        self.events.push(Event::Left(ip));
         info!(player = c.name, ip = %ip_text(ip), why, "left");
     }
 
@@ -664,6 +673,7 @@ impl Lobby {
             matched: None,
             ended: None,
             rb_peer: None,
+            plays_on: None,
             packets: Bucket::new(self.o.packet_rate, self.o.packet_rate * 2.0, now),
             bytes: Bucket::new(self.o.byte_rate, self.o.byte_rate * 2.0, now),
             joins: Bucket::new(2.0, 8.0, now),
@@ -723,8 +733,14 @@ impl Lobby {
         }
     }
 
-    /// The game's own traffic: only within a room, between its players.
+    /// The game's own traffic: only within a room or a match of the game server's, between its players; and to the server.
     fn on_game(&mut self, ip: u32, p: &[u8], dst: u32) {
+        if online::is_server(dst) {
+            return self.on_server(ip, dst, u16_at(p, 12), u16_at(p, 14), &p[16..]);
+        }
+        if !BROADCASTS.contains(&dst) && self.together(ip, dst) {
+            return self.to(dst, p.to_vec());
+        }
         let Some(session) = self.room_of(ip) else { return };
         for m in self.members(&session) {
             if m != ip && (m == dst || BROADCASTS.contains(&dst)) {
@@ -959,6 +975,10 @@ impl Lobby {
             return;
         }
         let dst = u32_at(p, 12);
+        // (two in one match of the game server's are partners as well)
+        if self.clients[&ip].rb_peer != Some(dst) && self.together(ip, dst) {
+            self.clients.get_mut(&ip).expect("a player").rb_peer = Some(dst);
+        }
         if self.part(ip).code == PUBLIC {
             let partner = self.clients[&ip].rb_peer == Some(dst);
             if !partner && !self.room_of(ip).is_some_and(|s| self.members(&s).contains(&dst)) {

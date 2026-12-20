@@ -96,7 +96,7 @@ pub fn session_of(body: &[u8]) -> Option<Session> {
 }
 
 /// A packet being written.
-pub struct Out(Vec<u8>);
+pub struct Out(pub(crate) Vec<u8>);
 
 impl Out {
     pub fn new(version: u8, kind: u8) -> Self {

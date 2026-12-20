@@ -945,3 +945,58 @@ fn whole(l: &Lobby) {
         assert_eq!(g.rooms, l.rooms.values().filter(|r| l.clients[&r.owner].part == *part).count());
     }
 }
+
+// ---- the game's own Online mode --------------------------------------------------------------------
+const PIA: [u8; 4] = [0x32, 0xab, 0x98, 0x64];
+
+fn datagram(g: &Game, dst: u32, sport: u16, dport: u16, body: &[u8]) -> Vec<u8> {
+    g.packet(DATA).u32(g.ip).u32(dst).u16(sport).u16(dport).bytes(body).done()
+}
+
+#[test]
+fn the_nat_check() {
+    let mut n = Net::new();
+    let g = n.player();
+    for (kind, to, asked, answers) in [
+        (101, GATEWAY, 10025, 10025),
+        (102, GATEWAY, 10025, 10125),
+        (102, GATEWAY, 10125, 10025),
+        (103, NAT_CHECK_SECOND, 10025, 10025),
+    ] {
+        n.send(&g, datagram(&g, to, 5000, asked, &Out(Vec::new()).u32(kind).u64(0).u32(0).done()));
+        let answer = Out(Vec::new()).u32(kind).u32(5000).u32(g.ip).u32(0).done();
+        let expected = g.packet(DATA).u32(to).u32(g.ip).u16(answers).u16(5000).bytes(&answer).done();
+        assert_eq!(n.all(&g, DATA), [expected], "{kind}");
+    }
+    for bad in [&[0; 4][..], &[0; 16]] {
+        n.send(&g, datagram(&g, GATEWAY, 5000, 10025, bad));
+        assert!(n.all(&g, DATA).is_empty());
+    }
+}
+
+#[test]
+fn two_the_game_server_put_together() {
+    let mut n = Net::new();
+    let (a, b, c) = (n.player(), n.player(), n.player());
+    n.lobby.take_events();
+    let pair = (a.ip, b.ip);
+    n.lobby.set_together(Box::new(move |x, y| (x, y) == pair || (y, x) == pair));
+    for (from, to, carried) in [(&a, &b, true), (&b, &a, true), (&a, &c, false), (&c, &b, false)] {
+        let p = datagram(from, to.ip, 5000, 6000, &PIA);
+        n.send(from, p.clone());
+        assert_eq!(n.all(to, DATA), if carried { vec![p] } else { vec![] });
+    }
+    for _ in 0..2 {
+        n.send(&a, datagram(&a, GATEWAY, 5555, 33335, &PIA)); // (said once)
+    }
+    n.send(&b, datagram(&b, GATEWAY, 5555, 33335, b"else"));
+    assert_eq!(n.lobby.take_events(), [Event::PlaysOn(a.ip, 5555)]);
+    let seat = |g: &Game, host: [u8; 4]| n.lobby.seat(g.ip, host.into());
+    let (here, there) = (seat(&a, [127, 0, 0, 1]).unwrap(), seat(&b, [127, 0, 0, 1]).unwrap());
+    assert_eq!((here.account.as_str(), here.name.as_str(), &here.partition), ("id1", "P1", &there.partition));
+    assert_eq!(seat(&a, [127, 0, 0, 2]), None);
+    n.lobby.received(&a.packet(LEAVE).u64(a.nonce).done(), a.at, n.now);
+    assert_eq!(n.lobby.take_events(), [Event::Left(a.ip)]);
+    let other = n.player_with(|g| g.code = "another");
+    assert_ne!(n.lobby.seat(other.ip, [127, 0, 0, 1].into()).unwrap().partition, there.partition);
+}

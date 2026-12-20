@@ -138,7 +138,7 @@ def connect_secure(net, addr, pid, ticket, source_key, name):
     sec = Client(net, addr, SECURE_PORT, session_key)
     assert struct.unpack("<I", StreamIn(sec.connect(connect.get())).buffer())[0] == (check + 1) & 0xFFFFFFFF
     reg = StreamOut()
-    reg.list([f"prudp:/address={addr[0]};port=12345;natf=0;natm=0;pmp=0;sid=15;type=2;upnp=0"], StreamOut.string)
+    reg.list([f"prudp:/address={addr[0]};port=12345;natf=0;natm=0;pmp=0;sid=15;upnp=0"], StreamOut.string)
     reg.anydata("NintendoLoginData", [(0, lambda d: None), (0, lambda d: d.string("token"))])
     s = sec.rpc(11, 4, reg.get())
     assert s.u32() == rmc.SUCCESS

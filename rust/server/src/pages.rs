@@ -6,6 +6,7 @@
 //! - `GET /mastery.json`: the accounts with the most points;
 //! - `GET /status.json`: how many players, rooms and matches.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -20,9 +21,10 @@ use axum::{Extension, Router};
 use opensmashmp_lobby::{ticket, Bucket, Status};
 use opensmashmp_rules::{Answer, Report, Results};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use tokio::sync::watch;
 use tracing::{error, info};
+
+use crate::online::Online;
 
 const MAX_BODY: usize = 4096;
 /// Signed-in requests a second from one address, and how many at once.
@@ -34,7 +36,8 @@ pub struct From(pub IpAddr);
 
 struct Shared {
     secret: Vec<u8>,
-    results: Mutex<Results>,
+    results: Arc<Mutex<Results>>,
+    online: Arc<Online>,
     status: watch::Receiver<Status>,
     rates: Mutex<HashMap<IpAddr, Bucket>>,
 }
@@ -58,8 +61,13 @@ fn text(json: String) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "application/json")], json)
 }
 
-pub fn router(secret: Vec<u8>, results: Results, status: watch::Receiver<Status>) -> Router {
-    let shared = Shared { secret, results: Mutex::new(results), status, rates: Mutex::default() };
+pub fn router(
+    secret: Vec<u8>,
+    results: Arc<Mutex<Results>>,
+    status: watch::Receiver<Status>,
+    online: Arc<Online>,
+) -> Router {
+    let shared = Shared { secret, results, online, status, rates: Mutex::default() };
     let none = || async { Refused(StatusCode::NOT_FOUND, "not found") };
     let method = || async { Refused(StatusCode::METHOD_NOT_ALLOWED, "method not allowed") };
     Router::new()
@@ -177,8 +185,11 @@ async fn top(State(shared): Server) -> Result<Response, Refused> {
 
 async fn counts(State(shared): Server) -> Result<Response, Refused> {
     let s = *shared.status.borrow();
+    let at = shared.clone();
     let (matches, updated) = shared.results(|r, now| Ok((r.matches(now)?, r.time_text(now)?))).await?;
+    let (online_rooms, online_playing) = at.online.playing();
     let counts = json!({"updated": updated, "online": s.online, "rooms": s.rooms, "open_rooms": s.open_rooms,
-        "playing": s.playing, "searching": s.searching, "matches": matches});
+        "playing": s.playing, "searching": s.searching,
+        "online_rooms": online_rooms, "online_playing": online_playing, "matches": matches});
     Ok(body(&counts).into_response())
 }

@@ -132,7 +132,7 @@ struct Waiting {
 }
 
 pub struct Results {
-    db: Connection,
+    pub(crate) db: Connection,
     waiting: HashMap<(bool, String), Waiting>,
     reported: HashMap<String, i64>,
     board: Option<(i64, String)>,
@@ -151,14 +151,19 @@ impl Results {
         Self::with(db)
     }
 
+    /// Kept nowhere: for tests.
+    pub fn in_memory() -> rusqlite::Result<Self> {
+        Self::with(Connection::open_in_memory()?)
+    }
+
     fn with(mut db: Connection) -> rusqlite::Result<Self> {
         db.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version == 0 {
-            let tx = db.transaction()?;
-            tx.execute_batch(SCHEMA)?;
-            tx.commit()?;
+        let tx = db.transaction()?;
+        for schema in [SCHEMA, crate::online::SCHEMA].iter().skip(version as usize) {
+            tx.execute_batch(schema)?;
         }
+        tx.commit()?;
         Ok(Results { db, waiting: HashMap::new(), reported: HashMap::new(), board: None })
     }
 
@@ -400,7 +405,7 @@ mod tests {
 
     impl Play {
         fn new() -> Self {
-            Play { r: Results::with(Connection::open_in_memory().unwrap()).unwrap(), now: DAY0 + 3600 }
+            Play { r: Results::in_memory().unwrap(), now: DAY0 + 3600 }
         }
         fn say(&mut self, who: &str, at: IpAddr, r: &Report) -> Points {
             self.r.reported.clear();
