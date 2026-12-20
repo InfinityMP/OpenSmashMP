@@ -1,0 +1,77 @@
+# OpenSmashMP
+
+An online server for [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate), the native PC
+port of *Super Smash Bros. Ultimate*: a lobby and relay for its netplay, and a game server for its Online mode
+(Quickplay and Battle Arenas). It is being adapted so that players can use it with their Infinity account.
+
+**Almost all of the code here was written by the OpenSmash-Ultimate and WindowSmash authors.** See
+[Credits](#credits).
+
+> Status: early work. The server is the last public version of OpenSmash's own, from 18 November 2026. Infinity
+> support is in development and there is no public Infinity server for this game yet.
+
+## Credits
+
+This server comes from OpenSmash-Ultimate, where it lived under `tools/` until
+[pull request #484](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/pull/484) moved it out (commit
+[`25b2e99`](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/commit/25b2e99)). This repository holds the 36
+files that commit removed, as they were in the commit before it, with their history: each imported commit keeps its
+author, date and message. Commit ids differ from the original ones because only these files were exported.
+
+| Who | What |
+| --- | --- |
+| **Denkishi** | Battle Arenas, the GSP leaderboard and match counts, rollback for Quickplay, direct paths through more routers, the status pages, the Discord tools and the deployment scripts |
+| **Levi Ladden ([SNO2207](https://github.com/SNO2207))** | [WindowSmash](https://github.com/OpenSmash-Ultimate/WindowSmash), where this server began: the lobby and relay, direct connections, the NEX game server, protocol SN versions 2 and 3, and support for ssbu-recomp's games |
+| **Victor Navega** | Repository maintenance |
+| [**ssbu-recomp**](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | Protocol SU, the room browser, matchmaking and rollback relay that SN version 3 follows |
+
+`git log` has the details, including the co-authors named in commit messages. `git shortlog -sn` counts commits.
+
+Thank you to everyone who worked on it. If you are one of the authors and want a credit corrected, please open an issue.
+
+OpenSmashMP is a separate project. It is not run, supported or endorsed by OpenSmash-Ultimate: please report problems
+with this server here, not to them.
+
+### What changed here
+
+The imported files are unmodified up to the commit "Add a README with credits". Everything after it is a change made in
+this repository, listed with its date in `git log`.
+
+## What is in it
+
+| Path | What it is |
+| --- | --- |
+| `tools/ssbu_relay.py` | The lobby and relay: rooms, matchmaking, rollback messages. Its header documents the protocol |
+| `tools/ssbu_online_lobby.py` | The same lobby with the game server for the game's own Online mode, and its HTTP pages |
+| `tools/nex/` | That game server: logins, matchmaking, Battle Arenas, ratings, leaderboard |
+| `tools/discord_status_bot.py` | A Discord bot that shows the players online |
+| `tools/deploy/` | OpenSmash's own deployment scripts, kept for reference |
+| `tests/`, `tools/nex/test_*.py` | Tests with simulated players; no game needed |
+
+The scripts in `tools/deploy/` name OpenSmash's servers and repository. Do not run them as they are.
+
+## Running it
+
+Python 3.8 or later, with no other packages.
+
+```
+python tools/ssbu_online_lobby.py --port 39421 --state state
+```
+
+Players reach it on that port over both UDP and TCP. `--help` lists the options.
+
+Tests:
+
+```
+python -m unittest discover -s tests
+cd tools
+python -m nex.selftest
+```
+
+## License
+
+GNU General Public License, version 3 or (at your option) any later version: **GPL-3.0-or-later**, the license of
+OpenSmash-Ultimate. [`LICENSE`](LICENSE) holds its text. Copyright stays with the authors of each commit.
+
+This repository has no game code, game files or keys. *Super Smash Bros. Ultimate* and related names belong to their
+respective owners. OpenSmashMP is not affiliated with or endorsed by Nintendo.
