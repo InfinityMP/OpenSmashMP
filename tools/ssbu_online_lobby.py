@@ -13,7 +13,7 @@ server uploads (POST /gsp/sync, signed), for the launchers, the game's Discord
 Rich Presence and the project's site (tools/nex/board.py). With lobby tickets on, players are their
 accounts there and earn mastery points (tools/nex/mastery.py): GET /mastery/me, GET /mastery.json.
 
-    python3 ssbu_online_lobby.py [the lobby's options] [--state DIR] [--nex-log 0|1|2]
+    python3 ssbu_online_lobby.py [the lobby's options] [--state DIR] [--nex-log 0|1|2] [--nex-record FILE]
 
 ssbu-recomp's games are served only with --su-port (none by default: ssbu_relay.py's lobby on the
 same machine has SU's usual port), and without the game server: it is WindowSmash's games' only.
@@ -101,6 +101,8 @@ class OnlineLobby(relay.Lobby):
         self.nex = make_server(self.nex_send, host="10.13.0.1", state_dir=o.state, log=self.say, verbose=o.nex_log)
         if getattr(self.nex, "board", None) is not None:
             self.nex.board.lobby = self   # (/status.json counts every connected game, tools/nex/board.py)
+        if getattr(o, "nex_record", None):
+            self.nex.record_calls(o.nex_record)
         self.nex.part_of = self.part_of
         self.nex.account_at = self.account_at
         if o.ticket_secret is not None and getattr(self.nex, "board", None) is not None:
@@ -390,9 +392,10 @@ def parse_args(argv=None):
     a.add_argument("--state", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "nex", "state"),
                    help="where the game server keeps accounts and ratings")
     a.add_argument("--nex-log", type=int, default=1, help="game server log: 0 quiet, 1 calls, 2 packets")
+    a.add_argument("--nex-record", help="a file for every call and answer of the game server, in full (nex/server.py, record_calls)")
     mine, rest = a.parse_known_args(argv)
     o = relay.parse_args(rest)
-    o.state, o.nex_log = mine.state, mine.nex_log
+    o.state, o.nex_log, o.nex_record = mine.state, mine.nex_log, mine.nex_record
     os.makedirs(o.state, exist_ok=True)
     return o
 

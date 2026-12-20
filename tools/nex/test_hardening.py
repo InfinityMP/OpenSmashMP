@@ -632,8 +632,36 @@ class Logs(Case):
                 self.assertEqual([f for f in saved if f.startswith("10-")], [])   # (nor are logins kept)
 
 
-class LiteLogs(Logs):
-    lite = True
+    def test_a_recording_is_whole_but_for_the_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.net = Net(tmp, 0)
+            path = os.path.join(tmp, "calls.jsonl")
+            self.net.server.record_calls(path)
+            c = selftest.login(self.net, ("10.13.0.2", 49152), NSA, NAME)
+            call(c, 110, 99, b"a" + struct.pack("<Q", NSA) + b"z")
+            auth = selftest.Client(self.net, ("10.13.0.3", 49152), AUTH_PORT)
+            auth.connect()
+            call(auth, 10, 6, login_param(TOKEN.upper()))
+            call(auth, 10, 6, login_param(f"ssbu-port.1.{NSA:016X}.{NAME}"))
+            self.net.server.recording.close()
+            with open(path, encoding="ascii") as f:
+                text = f.read()
+            for form in secret_forms():
+                self.assertNotIn(form, text)
+            rows = [json.loads(line) for line in text.splitlines()]
+            login = next(r for r in rows if (r["kind"], r["protocol"], r["method"]) == ("request", 10, 6))
+            self.assertEqual(len(login["body"]), 2 * len(login_param()))   # (every byte is in its place)
+            self.assertIn(b"AuthenticationInfo", bytes.fromhex(login["body"]))
+            answer = next(r for r in rows if r["kind"] == "response" and r["call"] == login["call"])
+            self.assertGreater(answer["size"], 100)
+            self.assertEqual(len(answer["body"]), 2 * answer["size"])
+            own = next(r for r in rows if r["kind"] == "request" and r["protocol"] == 110)
+            self.assertEqual(bytes.fromhex(own["body"]), b"a" + b"*" * 8 + b"z")
+            self.assertIn("error", [r["kind"] for r in rows])
+            self.assertIsNone([r for r in rows if r["kind"] == "request" and r["ip"] == "10.13.0.3"][0]["body"])
+
+
+class LiteLogs(Logs):    lite = True
 
 
 class Lobby(unittest.TestCase):

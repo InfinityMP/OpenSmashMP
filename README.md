@@ -91,6 +91,9 @@ python tools/ssbu_online_lobby.py --port 39421 --state state
 
 Players reach it on that port over both UDP and TCP. `--help` lists the options.
 
+`--nex-record FILE` writes every call the game makes to the game server, and every answer, to a file, without the
+players' sign-in tokens. It is how the Rust game server is checked against this one.
+
 ### Signed-in players only
 
 By default anyone can join. With a secret shared with whoever runs the accounts, only players holding a *lobby ticket*

@@ -17,6 +17,7 @@ logged in as; the secure server answers the rest, and only on connections that c
 ticket."""
 import hashlib
 import json
+import json
 import os
 import re
 import struct
@@ -38,6 +39,7 @@ BUILD_NAME = "ssbu-port nex 1"
 AUTH_PROTOCOLS = (10,)           # what the authentication server answers: Ticket Granting
 ACCOUNT = "account:"             # what a signed-in player's key in Accounts starts with, then the account id
 NSA_ID = re.compile(r"[0-9a-f]{16}\Z")   # (runtime/hle_env.c: "%016llx")
+PORT_TOKEN = re.compile(rb"ssbu-port\.[^\0]*")   # a login's token, in a message's bytes
 MAX_NAME = 32                    # characters of a player's name kept
 MAX_ACCOUNTS = 50000
 NEW_ACCOUNTS_RATE, NEW_ACCOUNTS_BURST = 1.0, 60   # new accounts a second, and at once
@@ -166,6 +168,7 @@ class NexServer:
         self.stream_writers = {}  # (addr, port) -> fn(bytes): a client's stream to that server port
         self.pia_ports = {}       # virtual address -> its Pia socket's port (see datagram())
         self.on_disconnect = []  # fn(conn) for services that keep per-player state
+        self.recording = None    # (record_calls)
         self.talk_rules = []     # fn(conn, conn) -> whether these two may exchange game traffic
         self.part_of = lambda ip: None   # (the lobby's) who may meet whom: game build and lobby code
         self.account_at = lambda ip: None   # (the lobby's) (account id, name) of the signed-in player there, or None
@@ -198,8 +201,45 @@ class NexServer:
             return f"({len(data)} B, not shown: they hold the account's NSA id)"
         return hexdump(data, limit)
 
-    def register(self, protocol, method, fn):
-        self.handlers[(protocol, method)] = fn
+    def record_calls(self, path):
+        """(for writing another server) From now on every call and answer, in full, goes into this file: one JSON object
+        a line, {"t": seconds, "ip": the player's virtual address, "pid", "server", "from": "game" or "server", "kind":
+        "request", "response" or "error", "call", "protocol", "method", "name", "error", "size", "body": hex}. The
+        login's token and the player's NSA id are there as '*'s, each as long as it was. Tickets are not hidden:
+        they are worth nothing once this process has ended."""
+        self.recording = open(path, "a", encoding="ascii", buffering=1)
+
+    def record(self, conn, who, data):
+        if self.recording is None:
+            return
+        row = {"t": round(self.now, 3), "ip": conn.addr[0], "pid": conn.pid or 0, "server": conn.server.name, "from": who}
+        try:
+            m = rmc.decode(data)
+        except Exception:
+            self.recording.write(json.dumps({**row, "kind": "undecodable", "size": len(data)}) + "\n")
+            return
+        row.update(kind="request" if m.request else "response" if m.success else "error", call=m.call_id, protocol=m.protocol,
+                   method=m.method, name=rmc.name_of(m.protocol, m.method if m.success else None), error=m.error, size=len(m.body))
+        token = PORT_TOKEN.search(m.body)
+        if m.request and m.protocol in AUTH_PROTOCOLS and m.method != 3 and token is None:
+            row["body"] = None   # (a login in a form not known: what is secret in it is not known either)
+        else:
+            body, secret = m.body, [self.accounts.nsa_of.get(conn.pid)]
+            if token is not None:
+                parts = token.group().decode("latin-1").split(".", 3)
+                secret += [p for p in parts if NSA_ID.match(p.lower())]
+                body = PORT_TOKEN.sub(lambda t: b"*" * len(t.group()), body)
+            for nsa in filter(None, secret):
+                for form in nsa_forms(nsa.lower()):
+                    body = body.replace(form, b"*" * len(form))
+            row["body"] = body.hex()
+        self.recording.write(json.dumps(row) + "\n")
+
+    def post(self, conn, data):
+        self.record(conn, "server", data)
+        conn.server.send_message(conn, data, self.now)
+
+    def register(self, protocol, method, fn):        self.handlers[(protocol, method)] = fn
 
     def datagram(self, addr, port, data, now, to_ip=None):
         """A datagram from a client (addr: (virtual ip, port)) to this server's UDP port; to_ip is
@@ -364,6 +404,7 @@ class NexServer:
 
     # ---- RMC ------------------------------------------------------------------------
     def message(self, conn, data):
+        self.record(conn, "game", data)
         try:
             m = rmc.decode(data)
         except Exception as e:
@@ -411,7 +452,7 @@ class NexServer:
             return
         if self.verbose > 1:
             self.info(f"{what} from {self.name(conn)}: {len(m.body)} B in, {len(body)} B out")
-        conn.server.send_message(conn, rmc.response(m.protocol, m.call_id, m.method, body), self.now)
+        self.post(conn, rmc.response(m.protocol, m.call_id, m.method, body))
 
     def save_request(self, m):
         """(debugging) The parameters of a request this server could not take, for replaying offline:
@@ -430,10 +471,10 @@ class NexServer:
             f.write(m.body)
 
     def reply_error(self, conn, m, code):
-        conn.server.send_message(conn, rmc.error(m.protocol, m.call_id, code), self.now)
+        self.post(conn, rmc.error(m.protocol, m.call_id, code))
 
     def reply(self, conn, m, body):
-        conn.server.send_message(conn, rmc.response(m.protocol, m.call_id, m.method, body), self.now)
+        self.post(conn, rmc.response(m.protocol, m.call_id, m.method, body))
 
     def call(self, conn, protocol, method, body, callback=None):
         """Our request to a client (notifications: the client never answers those)."""
@@ -441,7 +482,7 @@ class NexServer:
         self.call_id = self.call_id % 0x7FFFFFFF + 1
         if callback:
             self.pending_calls[cid] = callback
-        conn.server.send_message(conn, rmc.request(protocol, cid, method, body), self.now)
+        self.post(conn, rmc.request(protocol, cid, method, body))
 
     # ---- Ticket Granting (10) -------------------------------------------------------
     def validate_and_request_ticket_with_param(self, conn, s):
