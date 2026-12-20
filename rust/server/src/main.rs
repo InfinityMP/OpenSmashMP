@@ -189,7 +189,8 @@ async fn run() -> Result<(), String> {
             Err(e) => tracing::warn!("the Identity Provider's keys: {e} (asked again when a player signs in)"),
         }
         tracing::info!(%at, audience, "sign-in open (HTTP, this machine only): POST /signin/v1/ticket");
-        beside.spawn(signin::serve(tcp, signin::router(identity, secret)));
+        beside.spawn(signin::serve(tcp, signin::router(identity.clone(), secret, server.lobby())));
+        beside.spawn(signin::recheck(identity, server.lobby()));
     }
     if let (Some(url), Some(endpoint)) = (s.beholder.clone(), s.endpoint.clone()) {
         let beside_db = || s.db.parent().unwrap_or(Path::new("")).join("beholder.key");

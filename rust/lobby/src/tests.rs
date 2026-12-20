@@ -1000,3 +1000,33 @@ fn two_the_game_server_put_together() {
     let other = n.player_with(|g| g.code = "another");
     assert_ne!(n.lobby.seat(other.ip, [127, 0, 0, 1].into()).unwrap().partition, there.partition);
 }
+
+#[test]
+fn a_barred_account_is_out_and_stays_out() {
+    let mut net = Net::new();
+    let (barred, other) = (net.player(), net.player());
+    let mut accounts = net.lobby.accounts();
+    accounts.sort();
+    assert_eq!(accounts, ["id1", "id2"]);
+    assert!(net.lobby.bar("id1", unix() + 600));
+    net.collect();
+    assert_eq!(net.first(&barred, REJECT).unwrap()[12], TICKET, "told why");
+    assert_eq!(net.lobby.accounts(), ["id2"]);
+    net.refused(&barred, TICKET, BARRED); // (its ticket still good: refused all the same)
+    assert!(!net.lobby.bar("id9", unix() + 600), "nobody of that account in");
+    net.lobby.unbar("id1");
+    let mut back = barred.clone();
+    net.enter(&mut back);
+    assert_eq!(net.lobby.accounts().len(), 2);
+    let _ = other;
+}
+
+#[test]
+fn a_bar_ends() {
+    let mut net = Net::new();
+    let g = net.game();
+    net.lobby.bar("id1", unix().saturating_sub(1));
+    let mut g = g;
+    net.enter(&mut g);
+    assert_eq!(net.lobby.accounts(), ["id1"]);
+}

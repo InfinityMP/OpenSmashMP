@@ -91,6 +91,11 @@ this server and signed by the Identity Provider (`--identity`, `https://id.infin
 `--also-issuer`), whose public keys come from its `GET /identity/v1/keys`. A player is kept under their account id, not
 their gamertag. Requests are limited per account and per address.
 
+A ticket is read only when its player joins the lobby, so every 30 seconds the server asks the Identity Provider about
+the players in the lobby (`POST /identity/v1/seats/check`, with each one's last token). Those it says may not play any
+more (banned, account deleted) are put out of the lobby, and the tickets they still hold are refused until they sign in
+again. Nobody is put out when it can't be reached, or when it says more than half of those asked are gone at once.
+
 That listener takes identity tokens, so it only listens on this machine: an HTTPS front sends it the requests, and its
 `CF-Connecting-IP` (or `X-Forwarded-For`) names the caller. The lobby's public port does not answer there. The ticket
 secret is used only by this server, and never leaves it.

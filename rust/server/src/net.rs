@@ -68,6 +68,10 @@ impl Server {
         (self.status.subscribe(), self.online.clone())
     }
 
+    pub fn lobby(&self) -> Arc<Mutex<Lobby>> {
+        self.lobby.clone()
+    }
+
     pub fn at(&self) -> SocketAddr {
         self.udp.local_addr().expect("a bound socket")
     }

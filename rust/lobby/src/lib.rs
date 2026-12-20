@@ -41,6 +41,8 @@ const RB_MAX: usize = 1500;
 
 const ALREADY_ON: &str = "your account is already playing: close that game first";
 const OLD_CLIENT: &str = "this server needs a newer OpenSmash: update the game";
+/// (barred: the Identity Provider says this account may not play any more)
+const BARRED: &str = "your Infinity account may not play: see Infinity Launcher";
 const OTHER_BUILD: &str = "this server needs game version 13.0.5";
 
 #[derive(Debug, Clone)]
@@ -285,6 +287,8 @@ pub struct Lobby {
     out: Vec<(SocketAddr, Vec<u8>)>,
     events: Vec<Event>,
     together: Option<Together>,
+    /// Accounts that may not play, until (unix seconds): the tickets they still hold are refused until then.
+    barred: HashMap<String, u64>,
 }
 
 fn count16(n: usize) -> u16 {
@@ -318,12 +322,37 @@ impl Lobby {
             out: Vec::new(),
             events: Vec::new(),
             together: None,
+            barred: HashMap::new(),
         }
     }
 
     /// The packets to send since the last call.
     pub fn take_out(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
         std::mem::take(&mut self.out)
+    }
+
+    /// The accounts of the players in the lobby.
+    pub fn accounts(&self) -> Vec<String> {
+        self.clients.values().filter(|c| c.verified).map(|c| c.account.clone()).collect()
+    }
+
+    /// `account` may not play until `until` (unix seconds; past every ticket it may hold): out now if it is in. Whether
+    /// it was.
+    pub fn bar(&mut self, account: &str, until: u64) -> bool {
+        self.barred.insert(account.to_string(), until);
+        let Some(ip) = self.by_account.get(account).copied() else { return false };
+        let (version, at, nonce) = {
+            let c = &self.clients[&ip];
+            (c.version, c.at, c.nonce)
+        };
+        self.drop_client(ip, "barred");
+        self.reject(version, at, nonce, TICKET, BARRED);
+        true
+    }
+
+    /// `account` may play again (it was given a new sign-in).
+    pub fn unbar(&mut self, account: &str) {
+        self.barred.remove(account);
     }
 
     pub fn status(&self) -> Status {
@@ -561,6 +590,7 @@ impl Lobby {
         let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         // (the ticket first: the older a game, the less it can say of one)
         let player = match ticket::check(&self.o.secret, ticket, unix) {
+            Ok(p) if self.barred.get(&p.account).is_some_and(|until| *until > unix) => Err((TICKET, BARRED)),
             Ok(_) if level < self.o.min_client_level => Err((LEVEL, OLD_CLIENT)),
             Ok(player) => Ok(player),
             Err(why) => Err((TICKET, why)),
@@ -1140,6 +1170,8 @@ impl Lobby {
     // ---- housekeeping ----------------------------------------------------------------------------
     /// Players, rooms, searches and matches whose time is up.
     pub fn sweep(&mut self, now: Instant) {
+        let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.barred.retain(|_, until| *until > unix);
         let since = |t: Instant| now.saturating_duration_since(t);
         let (known, pending) = (self.o.client_timeout, self.o.pending_timeout);
         let gone = self.clients.iter().filter(|(_, c)| since(c.seen) > if c.verified { known } else { pending });

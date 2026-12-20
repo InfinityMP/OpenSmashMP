@@ -9,6 +9,11 @@
 //!
 //! This is served on a listener of its own, on this machine only: an HTTPS front sends it there, so identity tokens
 //! never cross the internet in the clear and the lobby's public port never takes one.
+//!
+//! A ticket is read only when its player joins the lobby, so every 30 seconds ([`recheck`]) the server sends the
+//! Identity Provider the last token of each player in the lobby (`POST /identity/v1/seats/check`), and bars those it
+//! says may not play any more (banned, account deleted): they are put out of the lobby, and the tickets they still
+//! hold are refused. A new sign-in, which the Identity Provider allows only once they may play, lifts it.
 
 use std::collections::HashMap;
 use std::io;
@@ -23,11 +28,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Router};
 use identity_token::{Claims, TokenError, Verifier};
-use opensmashmp_lobby::{ticket, Bucket};
+use opensmashmp_lobby::{ticket, Bucket, Lobby};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
+use crate::online::locked;
 use crate::pages::From;
 
 const KEYS: &str = "/identity/v1/keys";
@@ -39,6 +45,14 @@ const PER_ADDRESS: (f64, f64) = (1.0, 20.0);
 /// For one account: one every 10 seconds, 6 at once (the game asks again only when its ticket is near its end).
 const PER_ACCOUNT: (f64, f64) = (0.1, 6.0);
 const MAX_KEPT: usize = 4096;
+/// Signed-in accounts remembered at most.
+const MAX_SEATED: usize = 100_000;
+/// How often the Identity Provider is asked about the players in the lobby; one without the seat check, again.
+const RECHECK: Duration = Duration::from_secs(30);
+const RECHECK_UNSUPPORTED: Duration = Duration::from_secs(600);
+/// Tokens a call at most (the Identity Provider reads 32, in a 16 KiB body).
+const BATCH_TOKENS: usize = 32;
+const BATCH_BYTES: usize = 12 * 1024;
 
 pub struct Settings {
     /// The Identity Provider: its public URL, the issuer its tokens name, where its keys are.
@@ -54,6 +68,8 @@ pub struct Identity {
     settings: Settings,
     http: reqwest::Client,
     known: Mutex<Known>,
+    /// Each signed-in account's last identity token, and until when its last ticket holds (unix seconds).
+    seated: Mutex<HashMap<String, (String, u64)>>,
 }
 
 struct Known {
@@ -70,7 +86,8 @@ impl Identity {
     pub fn new(settings: Settings) -> Self {
         let verifier = Verifier::new(&settings.identity).also_issuers(&settings.also);
         let http = reqwest::Client::builder().timeout(TIMEOUT).build().expect("an HTTP client");
-        Identity { settings, http, known: Mutex::new(Known { verifier, keys: 0, fetched: None }) }
+        let known = Mutex::new(Known { verifier, keys: 0, fetched: None });
+        Identity { settings, http, known, seated: Mutex::default() }
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
@@ -127,6 +144,7 @@ struct Shared {
     identity: Arc<Identity>,
     secret: Vec<u8>,
     rates: Mutex<HashMap<String, Bucket>>,
+    lobby: Option<Arc<Mutex<Lobby>>>,
 }
 
 impl Shared {
@@ -148,8 +166,8 @@ impl IntoResponse for Refused {
     }
 }
 
-pub fn router(identity: Arc<Identity>, secret: Vec<u8>) -> Router {
-    let shared = Shared { identity, secret, rates: Mutex::default() };
+pub fn router(identity: Arc<Identity>, secret: Vec<u8>, lobby: Arc<Mutex<Lobby>>) -> Router {
+    let shared = Shared { identity, secret, rates: Mutex::default(), lobby: Some(lobby) };
     let none = || async { Refused(StatusCode::NOT_FOUND, "not found") };
     let method = || async { Refused(StatusCode::METHOD_NOT_ALLOWED, "method not allowed") };
     Router::new()
@@ -223,8 +241,116 @@ async fn ticket(shared: &Shared, ip: IpAddr, headers: &HeaderMap) -> Result<Valu
     let secs = shared.identity.settings.ticket_secs;
     let (signed, expires) = ticket_for(&shared.secret, account, &claims.name, unix(), secs)
         .ok_or(Refused(StatusCode::FORBIDDEN, "this account cannot play here"))?;
+    let mut seated = shared.identity.seated.lock().unwrap_or_else(|p| p.into_inner());
+    if seated.len() >= MAX_SEATED && !seated.contains_key(account) {
+        let now = unix();
+        seated.retain(|_, (_, until)| *until > now);
+    }
+    seated.insert(account.to_string(), (token.to_string(), expires));
+    drop(seated);
+    if let Some(lobby) = &shared.lobby {
+        locked(lobby).unbar(account); // (the Identity Provider gave a token: it may play)
+    }
     info!(name = claims.name, %ip, "signed in");
     Ok(json!({"ticket": signed, "expires": expires, "name": claims.name}))
+}
+
+/// What one check found.
+#[derive(Debug, PartialEq, Eq)]
+enum Checked {
+    /// The accounts gone, and why.
+    Gone(Vec<(String, String)>),
+    Unsupported,
+}
+
+impl Identity {
+    /// The tokens of the accounts in `accounts` that signed in here, in batches the Identity Provider reads; those of
+    /// accounts no longer here whose tickets have ended are forgotten.
+    fn batches(&self, accounts: &[String], now: u64) -> Vec<Vec<(String, String)>> {
+        let mut seated = self.seated.lock().unwrap_or_else(|p| p.into_inner());
+        seated.retain(|account, (_, until)| *until > now || accounts.contains(account));
+        let mut out: Vec<Vec<(String, String)>> = vec![];
+        let mut bytes = 0;
+        for account in accounts {
+            let Some((token, _)) = seated.get(account) else { continue };
+            if out.last().is_none_or(|b| b.len() >= BATCH_TOKENS || bytes + token.len() > BATCH_BYTES) {
+                out.push(vec![]);
+                bytes = 0;
+            }
+            bytes += token.len() + 3;
+            out.last_mut().expect("just made").push((account.clone(), token.clone()));
+        }
+        out
+    }
+
+    /// Asks the Identity Provider which of these accounts' players may not play any more.
+    async fn seats_check(&self, batch: &[(String, String)]) -> Result<Checked, String> {
+        let url = format!("{}/identity/v1/seats/check", self.settings.identity.trim_end_matches('/'));
+        let tokens: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
+        let body = json!({"aud": self.settings.audience, "tokens": tokens});
+        let answer = self.http.post(&url).json(&body).send().await.map_err(|e| format!("{url}: {e}"))?;
+        match answer.status().as_u16() {
+            200 => {}
+            404 | 405 => return Ok(Checked::Unsupported),
+            code => return Err(format!("{url}: HTTP {code}")),
+        }
+        let v: Value = answer.json().await.map_err(|e| format!("{url}: {e}"))?;
+        Ok(Checked::Gone(gone_of(&v, batch).ok_or_else(|| format!("{url}: no gone list"))?))
+    }
+}
+
+/// The accounts an answer of `seats/check` names, by their place in `batch`, and why.
+fn gone_of(answer: &Value, batch: &[(String, String)]) -> Option<Vec<(String, String)>> {
+    let gone = answer["gone"].as_array()?;
+    let named = |g: &Value| {
+        let (account, _) = batch.get(usize::try_from(g["index"].as_u64()?).ok()?)?;
+        Some((account.clone(), g["reason"].as_str().unwrap_or("GONE").to_string()))
+    };
+    Some(gone.iter().filter_map(named).collect())
+}
+
+/// Whether so many gone at once is to be believed: more than half of several is a fault there, not a wave of bans.
+fn believable(gone: usize, asked: usize) -> bool {
+    asked < 3 || gone * 2 <= asked
+}
+
+/// Runs for good: every 30 seconds, the players in the lobby who may not play any more are barred.
+pub async fn recheck(identity: Arc<Identity>, lobby: Arc<Mutex<Lobby>>) {
+    let mut wait = RECHECK;
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = RECHECK;
+        let accounts = locked(&lobby).accounts();
+        let now = unix();
+        for batch in identity.batches(&accounts, now) {
+            match identity.seats_check(&batch).await {
+                Ok(Checked::Gone(gone)) if !believable(gone.len(), batch.len()) => {
+                    warn!(
+                        gone = gone.len(),
+                        asked = batch.len(),
+                        "the Identity Provider says too many are gone at once: nobody barred"
+                    );
+                }
+                Ok(Checked::Gone(gone)) => {
+                    let until = now + identity.settings.ticket_secs + 60;
+                    for (account, reason) in gone {
+                        let was_in = locked(&lobby).bar(&account, until);
+                        identity.seated.lock().unwrap_or_else(|p| p.into_inner()).remove(&account);
+                        info!(account, reason, was_in, "may not play any more: barred");
+                    }
+                }
+                Ok(Checked::Unsupported) => {
+                    warn!("the Identity Provider has no seat check: asked again in 10 minutes");
+                    wait = RECHECK_UNSUPPORTED;
+                    break;
+                }
+                Err(e) => {
+                    warn!("the seat check: {e}");
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Serves `router` on `at`, which must be on this machine.
@@ -280,7 +406,7 @@ mod tests {
     }
 
     fn shared(id: Identity) -> Shared {
-        Shared { identity: Arc::new(id), secret: SECRET.to_vec(), rates: Mutex::default() }
+        Shared { identity: Arc::new(id), secret: SECRET.to_vec(), rates: Mutex::default(), lobby: None }
     }
 
     fn asking(token: &str) -> HeaderMap {
@@ -365,6 +491,44 @@ mod tests {
             out.push(ticket(s, IP, &asking(token)).await.is_ok());
         }
         out
+    }
+
+    #[tokio::test]
+    async fn signed_in_players_are_asked_about() {
+        let (id, issuer) = identity(&[]);
+        let s = shared(id);
+        let other = "fedcba9876543210fedcba9876543210";
+        for (uid, name) in [(UID, "Ann"), (other, "Bob")] {
+            ticket(&s, IP, &asking(&issuer.sign(&name.to_lowercase(), uid, name, ME, unix()))).await.ok().unwrap();
+        }
+        let id = &s.identity;
+        let now = unix();
+        let batches = id.batches(&[UID.to_string(), "nobody".to_string()], now);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(), [UID]);
+        assert_eq!(id.seated.lock().unwrap().len(), 2, "Bob's ticket still holds");
+        id.batches(&[], now + 3600);
+        assert!(id.seated.lock().unwrap().is_empty(), "forgotten once out and their tickets ended");
+    }
+
+    #[test]
+    fn many_in_batches() {
+        let (id, _) = identity(&[]);
+        let accounts: Vec<String> = (0..70).map(|i| format!("{i:032x}")).collect();
+        for a in &accounts {
+            id.seated.lock().unwrap().insert(a.clone(), ("t".repeat(300), unix() + 600));
+        }
+        let sizes: Vec<usize> = id.batches(&accounts, unix()).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [32, 32, 6]);
+    }
+
+    #[test]
+    fn what_seats_check_says() {
+        let batch = vec![("a".to_string(), "ta".to_string()), ("b".to_string(), "tb".to_string())];
+        let answer = json!({"gone": [{"index": 1, "name": "Bob", "reason": "BANNED"}, {"index": 7}], "unread": []});
+        assert_eq!(gone_of(&answer, &batch), Some(vec![("b".to_string(), "BANNED".to_string())]));
+        assert_eq!(gone_of(&json!({}), &batch), None);
+        assert!(believable(1, 2) && believable(2, 4) && !believable(3, 4) && believable(2, 2));
     }
 
     #[test]
