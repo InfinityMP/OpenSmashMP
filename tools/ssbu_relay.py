@@ -1075,7 +1075,7 @@ class Lobby:
 
     @staticmethod
     def room_order(r):
-        return not r.open, -r.count, 10 if r.distance is None else r.distance, r.created
+        return not r.open, -r.count, 10 if r.distance is None else r.distance, r.created, r.owner.ip   # (a coarse clock: two opened at once)
 
     def on_rooms(self, c, seq, now):
         """(SU, SN 3) The room browser: every room of its lobby code, its own build's (key's) first,
