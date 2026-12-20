@@ -60,6 +60,33 @@ python tools/ssbu_online_lobby.py --port 39421 --state state
 
 Players reach it on that port over both UDP and TCP. `--help` lists the options.
 
+### Signed-in players only
+
+By default anyone can join. With a secret shared with whoever runs the accounts, only players holding a *lobby ticket*
+signed with it can:
+
+```
+python tools/ssbu_online_lobby.py --port 39421 --state state --relay-only --min-client-level 1 --ticket-secret-file lobby.secret
+```
+
+- `--ticket-secret-file` takes a file with the secret, 16 bytes or more. The server does not start if it is missing or
+  too short. Each account can be in one game at a time, under the name in its ticket.
+- `--relay-only` sends all traffic through the server, so players never learn each other's address.
+- `--min-client-level` refuses older games. OpenSmash sends a level from 0.5.0 on.
+
+The ticket format is described in `tools/ssbu_relay.py` ("Lobby tickets"). Joining is not encrypted, so tickets should
+last minutes and the secret should be used for nothing else.
+
+OpenSmash 0.5.0 sends its ticket to the server it treats as official. These variables point it at another one:
+
+```
+SSBU_OFFICIAL_LOBBY=host:39421
+SSBU_NET_RELAY=host:39421
+SSBU_ONLINE_TICKET_FILE=path to the ticket
+```
+
+Not done yet: the leaderboard and match results still identify players by their install, not by their ticket.
+
 Tests:
 
 ```

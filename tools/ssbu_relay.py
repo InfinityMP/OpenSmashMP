@@ -24,6 +24,9 @@ room browser, matchmaking and a rollback relay here. --status-port serves GET /s
                           [--status-port 8080 [--status-bind 127.0.0.1]]
     python3 ssbu_relay.py --probe HOST[:PORT] [--room CODE] [--build ID]   (is a lobby there?)
 
+A lobby for signed-in players only: --ticket-secret-file FILE ("Lobby tickets" below), usually with
+--relay-only (no player learns another's address) and --min-client-level N (refuses older games).
+
 Python 3.8+, standard library only."""
 
 # ---- Protocol SN, versions 2 and 3 ---------------------------------------------------------------
@@ -36,11 +39,15 @@ Python 3.8+, standard library only."""
 #                       3: then sim u32, mod set: count u8 (32 at most), count x (hash u32, length u8 (31 at
 #                       most), name[length]): 121 bytes at least; bytes after the mod set are ignored (room
 #                       for later additions)
+#                       2, 3: then, from OpenSmash 0.5.0 on, blocks after the mod set (2: after 'W' 'S', sim u32,
+#                       mod set): 'T' 'K', length u16, lobby ticket (to the lobby the game takes as its official
+#                       one only); 'C' 'V', online level u16
 #  2 WELCOME     lobby: nonce u64, address u32, cookie u64, flags u8, members u8 (0: a lobby lists none)
 #                       flags 1 a lobby, 2 it introduces players; 3: 4 ROOMS, 8 MATCH, 16 RB (it has them)
 #  3 REJECT      lobby: nonce u64, reason u8, text[64]                         (in the JOIN's version)
 #                       reasons 1 full or too many from that address, 2 another netplay version, 4 not
 #                       13.0.5 (version 2 only); 3: 5 the mod set is not one (too many, a name too long, cut short)
+#                       7 no lobby ticket it takes, or its account is on already; 8 online level too low
 #                       then, where the lobby or relay knows the game wanted, its detail: 'W' 'D', build[40],
 #                       sim u32, flags u8 (1: sim and the mod set follow), mod set - the refused game says what
 #                       differs (runtime/net_relay.c refusal_detail; a private room's relay: 3 another build, 6
@@ -118,13 +125,24 @@ Python 3.8+, standard library only."""
 #   MATCH..      mm_find, mm_send, mm_tick, mm_state, net_match_*: as they are, in this header
 #   RB           net_rb_send and its T_RB case: as they are; the public code is "smash", not "public"
 #   the rest     WindowSmash's own, as now; PUNCH and DIRECT between two games of version 3 in version 3
+#
+# Lobby tickets (--ticket-secret-file): who a player is, signed by whoever runs the accounts and checked here with
+# the secret they share, with no request to them. The text is
+#     <account id>|<name>|<expiry, unix seconds>[|<issued>[|...]].<signature>
+# with the signature HMAC-SHA256 of everything before the last '.', in lower-case hex, 319 bytes in all at most (the
+# game's buffer). The name is the one the lobby shows, whatever the JOIN says. JOINs are not encrypted, so whoever can
+# read a player's traffic can use their ticket until it expires: sign them for minutes, not days, with a secret used for
+# this game only. A ticket is checked when a game joins; one that expires later does not end the session.
 import argparse
 import asyncio
 import collections
 import email.utils
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -162,6 +180,16 @@ RB, ROOMS, ROOM_INFO, ROOMS_END, MATCH, MATCH_STATE = range(16, 22)
 V3_JOIN_SIZE = JOIN_SIZE + 4 + 1   # (a JOIN of version 2's, the simulation version, a mod set of none)
 V3_PUBLIC = "smash"                # (the public lobby's code, where rollback messages go to opponents only)
 LOBBY, INTRODUCES, HAS_ROOMS, HAS_MATCH, HAS_RB = 1, 2, 4, 8, 16   # WELCOME's flags
+# Lobby tickets and the online level (a REJECT's reasons and texts: 63 bytes at most)
+REJECT_TICKET, REJECT_LEVEL = 7, 8
+TICKET_MAX = 319      # bytes: the game's buffer is 320, with the end of its string
+TICKET_SECRET_MIN = 16
+TICKET_BODY = re.compile(rb"([A-Za-z0-9_-]{1,64})\|([^|]{1,32})\|([0-9]{1,12})(?:\|[^|]*)*")   # (the name: NAME_LEN)
+NO_TICKET = "not signed in: sign in with your launcher, then join again"
+BAD_TICKET = "your sign-in is not valid here: sign in again"
+OLD_TICKET = "your sign-in has expired: sign in again"
+ALREADY_ON = "your account is already playing: close that game first"
+OLD_CLIENT = "this server needs a newer OpenSmash: update the game"
 
 # Local wireless's own messages (runtime/hle_net.c), carried in DATA between port 65511s:
 # 'L', type, 0, 0, payload.
@@ -236,6 +264,57 @@ def mods_block(raw):
             return None
         o += 5 + raw[o + 4]
     return bytes(raw[:o])
+
+
+def join_blocks(raw):
+    """The blocks a JOIN ends with, from raw (what follows its mod set): (lobby ticket or None, online level,
+    0 when it says none). Reading stops at a block this lobby does not know, or one cut short."""
+    ticket, level, o = None, 0, 0
+    while o + 4 <= len(raw):
+        tag, n = bytes(raw[o:o + 2]), struct.unpack_from(">H", raw, o + 2)[0]
+        o += 4
+        if tag == b"TK" and n <= TICKET_MAX and o + n <= len(raw):
+            ticket = bytes(raw[o:o + n])
+            o += n
+        elif tag == b"CV":
+            level = n
+        else:
+            break
+    return ticket, level
+
+
+def check_ticket(secret, ticket, now=None):
+    """((account id, name), None) of a ticket signed with secret and not expired, else (None, why not)."""
+    if not ticket:
+        return None, NO_TICKET
+    body, _, signature = ticket.rpartition(b".")
+    if not hmac.compare_digest(hmac.new(secret, body, hashlib.sha256).hexdigest().encode(), signature):
+        return None, BAD_TICKET
+    m = TICKET_BODY.fullmatch(body)
+    if m is None:
+        return None, BAD_TICKET
+    try:
+        name = m[2].decode("utf-8")
+    except UnicodeDecodeError:
+        return None, BAD_TICKET
+    if not name.isprintable() or not name.strip():
+        return None, BAD_TICKET
+    if int(m[3]) <= (time.time() if now is None else now):
+        return None, OLD_TICKET
+    return (m[1].decode(), name), None
+
+
+def read_ticket_secret(path):
+    """The secret in a file, without the space around it. Never a lobby that lets anyone in because its file is
+    missing or empty: the program stops."""
+    try:
+        with open(path, "rb") as f:
+            secret = f.read().strip()
+    except OSError as e:
+        raise SystemExit(f"--ticket-secret-file: {e}")
+    if len(secret) < TICKET_SECRET_MIN:
+        raise SystemExit(f"--ticket-secret-file: {path} holds {len(secret)} bytes, {TICKET_SECRET_MIN} at least are needed")
+    return secret
 
 
 def reject_detail(build, sim=0, mods=None):
@@ -363,6 +442,7 @@ class Client:
     def __init__(self, at, nonce, ip, name, part, now, o, wire=None):
         self.at, self.nonce, self.ip, self.name, self.part = at, nonce, ip, name, part
         self.wire = wire       # the protocol it speaks (None: SN)
+        self.account = None    # its account id, from its lobby ticket (None: this lobby asks for none)
         self.build, self.code = b"", ""   # (its part: wire, build and lobby code)
         self.code_key = None   # (wire, lobby code): its part and the parts of other builds with that code
         self.mods = None       # (SU, SN 3) its mod set (None: its game does not say)
@@ -432,13 +512,15 @@ class Listing:
 def options(**overrides):
     """The lobby's settings (main's command line; tests override some). su_port, status_port: SU's
     port, the status page's, nat_port and su_nat_port the NAT ports of SN and SU, where games' PROBEs
-    show their routers' second port (None: not served, 0: any free port)."""
+    show their routers' second port (None: not served, 0: any free port). ticket_secret: bytes, only players
+    with a ticket signed with it are let in (None: anyone is)."""
     o = argparse.Namespace(port=DEFAULT_PORT, su_port=None, bind="0.0.0.0", verbose=False, banlist=None,
                            max_clients=2000, max_pending=1000, per_ip=8, gate_rate=5.0, gate_burst=20,
                            packet_rate=600.0, byte_rate=400_000.0, max_data=1500, su_max_data=1500 + NI_SIZE,
                            client_timeout=10.0, pending_timeout=3.0, listed_for=3.5, listing_timeout=10.0,
                            search_for=120.0, match_for=180.0, status_port=None, status_bind="127.0.0.1",
-                           tick=1.0, stats=60.0, nat_port=None, su_nat_port=None)
+                           tick=1.0, stats=60.0, nat_port=None, su_nat_port=None,
+                           ticket_secret=None, relay_only=False, min_client_level=0)
     for k, v in overrides.items():
         setattr(o, k, v)
     return o
@@ -453,6 +535,7 @@ class Lobby:
         self.nat_ports = {}     # wire (SN, SU) -> the transport of its NAT port
         self.by_addr = {}       # (wire of the port, (host, port)) -> Client
         self.by_ip = {}         # virtual address -> Client
+        self.by_account = {}    # account id -> Client, with lobby tickets (one game at a time each)
         self.parts = {}         # (wire name, build, lobby code), SN 3: (..., build, simulation, mods, code) -> set of Client
         self.part_rooms = {}    # part -> set of Listing
         self.code_rooms = {}    # (wire name, lobby code) -> set of Listing, every build's
@@ -619,6 +702,8 @@ class Lobby:
         self.dirty_clients.discard(c)
         self.by_addr.pop(((c.wire or self.sn).port, c.at), None)
         self.by_ip.pop(c.ip, None)
+        if self.by_account.get(c.account) is c:
+            del self.by_account[c.account]
         players = self.parts.get(c.part)
         if players is not None:
             players.discard(c)
@@ -788,36 +873,59 @@ class Lobby:
         room, name = text(p[12:12 + NAME_LEN]), text(p[12 + NAME_LEN:12 + 2 * NAME_LEN])
         build = p[12 + 2 * NAME_LEN:JOIN_SIZE].rstrip(b"\0")
         part = mods = None
+        at_mods = JOIN_SIZE + (4 if wire is self.sn3 else 6)   # (2: after 'W' 'S' and sim, from a game that says them)
         if wire is self.sn3:
-            sim, mods = struct.unpack_from(">I", p, JOIN_SIZE)[0], mods_block(p[JOIN_SIZE + 4:])
+            sim, mods = struct.unpack_from(">I", p, JOIN_SIZE)[0], mods_block(p[at_mods:])
             if mods is None:
                 if not self.is_banned(at[0]) and self.gate(at, now):
                     self.reject(wire, at, nonce, 5, "the lobby cannot read your game's mod list")
                 return
             part = (wire.name, build.upper(), sim, mods_key(mods), room)
-        c = self.join(wire, at, c, nonce, room, name, build, now, part)
+        elif p[JOIN_SIZE:JOIN_SIZE + 2] == b"WS":
+            mods = mods_block(p[at_mods:])
+        account = None
+        if self.o.ticket_secret is not None or self.o.min_client_level > 0:
+            ticket, level = join_blocks(p[at_mods + len(mods):]) if mods is not None else (None, 0)
+            reason, why = REJECT_LEVEL, OLD_CLIENT if level < self.o.min_client_level else None
+            if self.o.ticket_secret is not None:   # (said first: the older the game, the less it can say of a ticket)
+                who, refused = check_ticket(self.o.ticket_secret, ticket)
+                if refused is not None:
+                    reason, why = REJECT_TICKET, refused
+                else:
+                    account, name = who
+            if why is not None:
+                self.refuse(wire, at, nonce, reason, why, now)
+                return
+        c = self.join(wire, at, c, nonce, room, name, build, now, part, account)
         if c is None:
             return
-        flags = LOBBY | INTRODUCES
+        flags = LOBBY if self.o.relay_only else LOBBY | INTRODUCES
         if wire is self.sn3:
             c.sim, c.mods = sim, mods
             flags |= HAS_ROOMS | HAS_MATCH | HAS_RB
         self.to(c, wire.header(WELCOME) + nonce + struct.pack(">IQB", c.ip, c.cookie, flags) + b"\0")
 
-    def join(self, wire, at, c, nonce, room, name, build, now, part=None):
+    def refuse(self, wire, at, nonce, reason, why, now):
+        """Turns away a game whose ticket or online level is not enough (answered as any stranger: rate-limited)."""
+        self.drops["ticket" if reason == REJECT_TICKET else "online level"] += 1
+        if not self.is_banned(at[0]) and self.gate(at, now):
+            self.log(f"refused {at[0]}:{at[1]}: {why}")
+            self.reject(wire, at, nonce, reason, why)
+
+    def join(self, wire, at, c, nonce, room, name, build, now, part=None, account=None):
         """The player a JOIN comes from (c: the one at its address, if any): a new one, one back
         from a new port, or the same again; None when it is turned away. part: its key (by default
-        the wire's name, its build and lobby code)."""
+        the wire's name, its build and lobby code). account: its account id, from its lobby ticket."""
         if self.is_banned(at[0]):
             self.drops["banned"] += 1
             return None
         part = part or (wire.name, build, room)
-        if c is not None and (c.nonce != nonce or (c.wire or self.sn) is not wire or c.part != part):
+        if c is not None and (c.nonce != nonce or (c.wire or self.sn) is not wire or c.part != part or c.account != account):
             self.drop(c, "restarted")   # (a new game from the same place, or another version or key)
             c = None
         if c is None:   # a player back from a new place (its router changed its port)?
             for other in self.parts.get(part, ()):
-                if other.nonce == nonce and other.verified:
+                if other.nonce == nonce and other.verified and other.account == account:
                     del self.by_addr[wire.port, other.at]
                     self.per_ip[other.at[0]] -= 1
                     if self.per_ip[other.at[0]] <= 0:
@@ -840,11 +948,20 @@ class Lobby:
             why = ("the lobby is full" if len(self.by_addr) >= self.o.max_clients or self.pending >= self.o.max_pending
                    else f"too many players from your address ({self.o.per_ip})" if self.per_ip[at[0]] >= self.o.per_ip
                    else None)
+            if why is None and account is not None and account in self.by_account:
+                # (the one that is on stays: two games that took each other's place would both keep coming back. One
+                # that crashed is gone after client_timeout, and the game asks again by itself)
+                self.drops["account already on"] += 1
+                self.reject(wire, at, nonce, REJECT_TICKET, ALREADY_ON)
+                return None
             ip = self.new_ip() if why is None else None
             if ip is None:
                 self.reject(wire, at, nonce, 1, why or "the lobby is full")
                 return None
             c = Client(at, nonce, ip, name, part, now, self.o, wire)
+            if account is not None:
+                c.account = account
+                self.by_account[account] = c
             c.build, c.code, c.code_key = build, room, (wire.name, room)
             self.by_addr[wire.port, at], self.by_ip[ip] = c, c
             self.parts.setdefault(part, set()).add(c)
@@ -915,6 +1032,9 @@ class Lobby:
         o = 12 + 2 * NAME_LEN + BUILD_LEN
         build = p[12 + 2 * NAME_LEN:o].rstrip(b"\0")
         lan_ip, lan_port = struct.unpack_from(">IH", p, o)
+        if self.o.ticket_secret is not None:   # (SU's JOIN has no place for a ticket)
+            self.refuse(self.su, at, nonce, REJECT_TICKET, NO_TICKET, now)
+            return
         c = self.join(self.su, at, c, nonce, code, name, build, now)
         if c is None:
             return
@@ -1321,7 +1441,7 @@ class Lobby:
 
     def pair_secret(self, listing, a, b, now):
         """The secret of two players of a room, or 0 when they are not to be introduced."""
-        if not (a.direct_ok and b.direct_ok):
+        if self.o.relay_only or not (a.direct_ok and b.direct_ok):
             return 0
         key = frozenset((a, b))
         s = listing.pair_secrets.get(key)
@@ -1487,7 +1607,7 @@ async def serve(o, make=None):
         if o.su_port is not None:
             await loop.create_datagram_endpoint(lambda: Endpoint(lobby, lobby.su), local_addr=(o.bind, o.su_port))
         for wire, nat in ((lobby.sn, getattr(o, "nat_port", None)), (lobby.su, getattr(o, "su_nat_port", None))):
-            if nat is not None and (wire is lobby.sn or o.su_port is not None):
+            if nat is not None and not o.relay_only and (wire is lobby.sn or o.su_port is not None):
                 lobby.nat_ports[wire], _ = await loop.create_datagram_endpoint(lambda w=wire: NatEndpoint(lobby, w), local_addr=(o.bind, nat))
         if o.status_port is not None:
             lobby.status_server = await asyncio.start_server(lobby.status, o.status_bind, o.status_port, limit=STATUS_REQUEST)
@@ -1505,6 +1625,12 @@ def say_more(o, lobby):
     for wire, t in lobby.nat_ports.items():
         Lobby.say(f"NAT port for {wire.name} on UDP {o.bind}:{t.get_extra_info('sockname')[1]} (open it in the firewall too: "
                   f"games compare their routers' ports there)")
+    if o.ticket_secret is not None:
+        Lobby.say("signed-in players only: a game needs a lobby ticket to join")
+    if o.min_client_level > 0:
+        Lobby.say(f"games of online level {o.min_client_level} or later only")
+    if o.relay_only:
+        Lobby.say("relay only: players are never told each other's address")
     if lobby.status_server is not None:
         Lobby.say("status page on http://%s:%d/status" % lobby.status_server.sockets[0].getsockname()[:2])
 
@@ -1627,6 +1753,12 @@ def parse_args(argv=None, **defaults):
                    help="UDP port where games show their routers' second port, for direct paths through routers that hand out "
                         "ports in turn; open it in the firewall too (0: none; default: --port + 10)")
     a.add_argument("--su-nat-port", type=int, default=-1, help="the same for SU (0: none; default: --su-port + 10)")
+    a.add_argument("--ticket-secret-file", metavar="FILE",
+                   help="let in only players with a lobby ticket signed with the secret in this file (default: anyone)")
+    a.add_argument("--relay-only", action="store_true",
+                   help="never introduce players to each other: all traffic goes through the lobby, nobody learns an address")
+    a.add_argument("--min-client-level", type=int, default=d.min_client_level,
+                   help="refuse games whose online level is lower, or that say none (0: let all in; default %(default)s)")
     a.add_argument("--probe", metavar="HOST[:PORT]", help="instead of serving: check the lobby at this address")
     a.add_argument("--room", default="smash", help="(--probe) the lobby code (default: the public lobby)")
     a.add_argument("--build", default=REQUIRED_BUILD.decode(), help="(--probe) the game build id to join with "
@@ -1634,6 +1766,8 @@ def parse_args(argv=None, **defaults):
     args = a.parse_args(argv)
     for k, v in vars(args).items():
         setattr(d, k, v)
+    if d.ticket_secret_file is not None:
+        d.ticket_secret = read_ticket_secret(d.ticket_secret_file)
     d.su_port, d.status_port = d.su_port or None, d.status_port or None
     d.nat_port = (d.port + NAT_PORT_OFFSET if d.port else None) if d.nat_port < 0 else d.nat_port or None
     d.su_nat_port = (d.su_port + NAT_PORT_OFFSET if d.su_port else None) if d.su_nat_port < 0 else d.su_nat_port or None
