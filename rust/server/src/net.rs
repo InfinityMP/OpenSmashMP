@@ -41,8 +41,16 @@ pub struct Server {
 impl Server {
     /// Port 0: any that is free.
     pub async fn bind(ip: IpAddr, port: u16, o: Options, results: Results) -> io::Result<Self> {
-        let tcp = TcpListener::bind((ip, port)).await?;
-        let udp = UdpSocket::bind(tcp.local_addr()?).await?;
+        // Port 0: the free TCP port may be one Windows keeps for UDP (Hyper-V's reserved ranges); then another.
+        let mut tries = if port == 0 { 20 } else { 1 };
+        let (tcp, udp) = loop {
+            let tcp = TcpListener::bind((ip, port)).await?;
+            match UdpSocket::bind(tcp.local_addr()?).await {
+                Ok(udp) => break (tcp, udp),
+                Err(_) if tries > 1 => tries -= 1,
+                Err(e) => return Err(e),
+            }
+        };
         // (a match is 60 packets a second from each player; a burst must wait here, not be lost)
         let socket = socket2::SockRef::from(&udp);
         let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
