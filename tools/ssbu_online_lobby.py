@@ -10,7 +10,8 @@ The same TCP port answers HTTP: the GSP leaderboard (GET /leaderboard.json), agg
 (GET /status.json), a player's own
 GSP and place (GET /gsp/me, GET /gsp/records, POST /gsp/profile, signed), and the results a game with its own NEX
 server uploads (POST /gsp/sync, signed), for the launchers, the game's Discord
-Rich Presence and the project's site (tools/nex/board.py).
+Rich Presence and the project's site (tools/nex/board.py). With lobby tickets on, players are their
+accounts there and earn mastery points (tools/nex/mastery.py): GET /mastery/me, GET /mastery.json.
 
     python3 ssbu_online_lobby.py [the lobby's options] [--state DIR] [--nex-log 0|1|2]
 
@@ -101,12 +102,19 @@ class OnlineLobby(relay.Lobby):
         if getattr(self.nex, "board", None) is not None:
             self.nex.board.lobby = self   # (/status.json counts every connected game, tools/nex/board.py)
         self.nex.part_of = self.part_of
+        self.nex.account_at = self.account_at
+        if o.ticket_secret is not None and getattr(self.nex, "board", None) is not None:
+            self.nex.board.sign_in = lambda t: relay.check_ticket(o.ticket_secret, t.encode("latin-1", "replace"))[0]
         self.streams = {}        # virtual address -> the player's open NEX streams (writers)
         self.handshakes = collections.Counter()   # address -> its TCP connections not known yet
 
     def part_of(self, ip):
         c = self.by_ip.get(ip_int(ip))
         return c.part if c is not None else None
+
+    def account_at(self, ip):
+        c = self.by_ip.get(ip_int(ip))
+        return (c.account, c.name) if c is not None and c.account is not None else None
 
     def nex_send(self, addr, sport, data, src_ip=None):
         ip, port = addr
@@ -320,7 +328,7 @@ class OnlineLobby(relay.Lobby):
             code, data = 413, b'{"error":"too large"}'
         elif method == "OPTIONS":
             code, data = 204, b""
-        elif method == "POST" and path == "/gsp/link":
+        elif method == "POST" and path == "/gsp/link" and self.nex.board.sign_in is None:
             # (Discord is asked off the event loop: the lobby's streams must not wait for it; the rest runs in the loop)
             board = self.nex.board
             job, refused = board.link_request(body, time.monotonic(), peer)

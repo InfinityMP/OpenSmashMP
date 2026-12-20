@@ -43,7 +43,7 @@ this repository, listed with its date in `git log`.
 | --- | --- |
 | `tools/ssbu_relay.py` | The lobby and relay: rooms, matchmaking, rollback messages. Its header documents the protocol |
 | `tools/ssbu_online_lobby.py` | The same lobby with the game server for the game's own Online mode, and its HTTP pages |
-| `tools/nex/` | That game server: logins, matchmaking, Battle Arenas, ratings, leaderboard |
+| `tools/nex/` | That game server: logins, matchmaking, Battle Arenas, ratings, leaderboard, mastery points |
 | `tools/discord_status_bot.py` | A Discord bot that shows the players online |
 | `tools/deploy/` | OpenSmash's own deployment scripts, kept for reference |
 | `tests/`, `tools/nex/test_*.py` | Tests with simulated players; no game needed |
@@ -85,7 +85,27 @@ SSBU_NET_RELAY=host:39421
 SSBU_ONLINE_TICKET_FILE=path to the ticket
 ```
 
-Not done yet: the leaderboard and match results still identify players by their install, not by their ticket.
+On such a server a player is the account in their ticket: in the game server, in the leaderboard and in match results.
+
+### Mastery points
+
+With tickets on, accounts earn points with each fighter they play. The game reports how a match ended; the server works
+out the points, by the rules OpenSmash's client shows on its results screen:
+
+| | Points |
+| --- | --- |
+| Playing the match | 50 |
+| Winning it | 50, and 10 for each stock left (30 at most) |
+| Losing it | 10 for each stock taken (20 at most) |
+| The opponent left | 50; nothing for the player who left |
+| First win of the day with a fighter | 50 |
+
+Only Quickplay and Battle Arena matches of two players that last a minute or more count. Both games must report the same
+result, each with its own account's ticket. The same two accounts earn points together in 5 matches a day, an account
+earns 2000 points a day at most, and two players at one internet address earn none. Days are UTC.
+
+- `GET /mastery/me`, with the ticket in `X-OpenSmash-Ticket`: the account's points, games and wins by fighter.
+- `GET /mastery.json`: the accounts with the most points, in all and by fighter. It shows names, never account ids.
 
 Tests:
 

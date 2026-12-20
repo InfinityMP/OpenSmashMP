@@ -62,7 +62,12 @@ A player is named by player_id(nsa): a hash of their install's NSA id (runtime/h
 game and launchers know. A signed request proves it without sending it: X-OpenSmash-Player (the id),
 X-OpenSmash-Time (unix seconds) and X-OpenSmash-Sig, hex HMAC-SHA256 with the NSA id (its 16 hex digits, as text)
 as the key over "opensmash1\\n<what>\\n<player>\\n<time>\\n<payload>" (what: "me", "records", "profile", "link",
-"sync" or "match"; payload: "", "", "<name>\\n<discord>", "<token>\\n<1|0>" or the data string). A time more than MAX_SKEW seconds off is refused."""
+"sync" or "match"; payload: "", "", "<name>\\n<discord>", "<token>\\n<1|0>" or the data string). A time more than MAX_SKEW seconds off is refused.
+
+On a server for signed-in players (tools/ssbu_relay.py, "Lobby tickets") all of that is replaced: a player is the account
+of the ticket in X-OpenSmash-Ticket and nothing else. GET /gsp/me, GET /mastery/me and POST /match/played take it, GET
+/mastery.json is open to all (nex/mastery.py), and what is for installs alone (/gsp/link, /gsp/profile, /gsp/sync,
+/gsp/records) is refused."""
 import hashlib
 import hmac
 import itertools
@@ -73,9 +78,10 @@ import time
 import urllib.error
 import urllib.request
 
+from .mastery import Mastery, read_report
 from .matches import Matches
 from .ranked import clamp_rating
-from .server import Bucket, JsonStore
+from .server import ACCOUNT, Bucket, JsonStore
 from .services import POWER_RECORD
 
 MAX_SKEW = 300            # seconds a signed request's time may be off
@@ -145,6 +151,8 @@ def avatar_url(discord_id, avatar, discriminator=None):
     """The URL of a Discord account's profile picture, 64 px: the uploaded one (PNG, also for an animated one) when
     avatar is its hash, else the default avatar Discord shows (index (id >> 22) % 6; discriminator % 5 for a legacy
     account with a discriminator other than "0")."""
+    if not discord_id.isdigit():   # (a lobby account, no Discord one)
+        return ""
     if isinstance(avatar, str) and AVATAR_HASH.fullmatch(avatar):
         return f"{DISCORD_CDN}avatars/{discord_id}/{avatar}.png?size=64"
     if isinstance(discriminator, str) and discriminator.isdigit() and int(discriminator) != 0:
@@ -273,6 +281,8 @@ class Board:
         self.link_at = {}                # pid -> when it last had a token verified
         self.profiles = Profiles(getattr(nex, "state_dir", None))
         self.matches = Matches(getattr(nex, "state_dir", None))
+        self.mastery = Mastery(getattr(nex, "state_dir", None))
+        self.sign_in = None      # (the lobby's, for signed-in players only) fn(ticket text) -> (account id, name) or None
         self.by_player = {}      # player id -> (pid, NSA id)
         self.player_of = {}      # pid -> player id
         self.indexed_users = -1
@@ -322,6 +332,8 @@ class Board:
         if known is None:
             return None
         pid, nsa = known
+        if nsa.startswith(ACCOUNT):   # (no secret: nothing is signed with it)
+            return None
         return pid if hmac.compare_digest(signature(nsa, what, player, t, payload), sig.lower()) else None
 
     # ---- the leaderboard ------------------------------------------------------------------------
@@ -716,6 +728,42 @@ class Board:
         self.profiles.flush(now, force)
         self.allowed.flush(now, force)
         self.matches.flush(now, force)
+        self.mastery.flush(now, force)
+
+    # ---- signed-in players (lobby tickets) --------------------------------------------------------
+    def signed_in(self, pid, account, name):
+        """The game server let the account's game in as pid: its row on the leaderboard has the account's name."""
+        old = self.profiles.of_pid.get(str(pid)) or {}
+        if (old.get("discord_id"), old.get("name")) != (ACCOUNT + account, name):
+            self.profiles.link(pid, ACCOUNT + account, name, True, time.time())
+            self.cache = None
+
+    def http_account(self, method, path, headers, body, now, peer):
+        """http() for the pages that are a player's own, when players are accounts."""
+        who = self.sign_in(headers.get("x-opensmash-ticket", ""))
+        if who is None:
+            return 403, b'{"error":"not signed in"}'
+        account, name = who
+        if method == "GET" and path == "/mastery/me":
+            return 200, json.dumps(self.mastery.me(account), separators=(",", ":")).encode()
+        if method == "GET" and path == "/gsp/me":
+            known = self.nex.accounts.data["users"].get(ACCOUNT + account)
+            if known is None:   # (never in the Online mode)
+                return 404, b'{"error":"nothing yet"}'
+            return 200, json.dumps(self.me(known["pid"], now), separators=(",", ":")).encode()
+        if method == "POST" and path == "/match/played":
+            if len(body) > MAX_LINK_BODY:
+                return 413, b'{"error":"too large"}'
+            data, match = read_report(body)
+            if match is None:
+                return 400, b'{"error":"bad data"}'
+            code, answer = self.matches.report(ACCOUNT + account, data)
+            if code == 200:
+                said = self.mastery.report(account, name, peer, match)
+                self.nex.info(f"match {match['id']} ({match['mode']}) reported by {name}: points {said}")
+                answer = json.dumps({**json.loads(answer), "mastery": said}, separators=(",", ":")).encode()
+            return code, answer
+        return 403, b'{"error":"not for accounts"}'
 
     # ---- HTTP (tools/ssbu_online_lobby.py hands each request here) --------------------------------
     def http(self, method, path, headers, body, now=None, peer=None):
@@ -730,6 +778,15 @@ class Board:
             method == "POST" and path in ("/gsp/sync", "/match/played", "/gsp/profile", "/gsp/link"))
         if signed and path != "/gsp/link" and not self.ip_allowed(peer, now):   # (link_request takes its own)
             return 429, b'{"error":"too many requests"}'
+        if self.sign_in is not None:
+            if method == "GET" and path == "/mastery.json":
+                return 200, self.mastery.top(now)
+            if method == "GET" and path == "/mastery/me":
+                if not self.ip_allowed(peer, now):
+                    return 429, b'{"error":"too many requests"}'
+                signed = True
+            if signed:
+                return self.http_account(method, path, headers, body, now, peer)
         if method == "GET" and path == "/gsp/me":
             pid = self.verify(headers.get("x-opensmash-player"), headers.get("x-opensmash-time"),
                               headers.get("x-opensmash-sig"), "me")

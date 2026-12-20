@@ -36,6 +36,7 @@ PIA_MAGIC = bytes.fromhex("32ab9864")   # the start of every Pia packet
 SERVER_PID = 2                   # the secure server's "Quazal Rendez-Vous" principal
 BUILD_NAME = "ssbu-port nex 1"
 AUTH_PROTOCOLS = (10,)           # what the authentication server answers: Ticket Granting
+ACCOUNT = "account:"             # what a signed-in player's key in Accounts starts with, then the account id
 NSA_ID = re.compile(r"[0-9a-f]{16}\Z")   # (runtime/hle_env.c: "%016llx")
 MAX_NAME = 32                    # characters of a player's name kept
 MAX_ACCOUNTS = 50000
@@ -101,7 +102,8 @@ class JsonStore:
 
 
 class Accounts(JsonStore):
-    """NSA id -> PID and name, kept in a JSON file."""
+    """NSA id -> PID and name, kept in a JSON file. On a server for signed-in players the key is their account
+    (ACCOUNT and its id) instead: the same player on another computer, another one on the same."""
 
     def __init__(self, path):
         super().__init__(path)
@@ -166,6 +168,7 @@ class NexServer:
         self.on_disconnect = []  # fn(conn) for services that keep per-player state
         self.talk_rules = []     # fn(conn, conn) -> whether these two may exchange game traffic
         self.part_of = lambda ip: None   # (the lobby's) who may meet whom: game build and lobby code
+        self.account_at = lambda ip: None   # (the lobby's) (account id, name) of the signed-in player there, or None
         self.register(10, 6, self.validate_and_request_ticket_with_param)
         self.register(10, 3, self.request_ticket)
         self.register(11, 1, self.register_urls)
@@ -464,12 +467,19 @@ class NexServer:
             raise rmc.NexError(rmc.RENDEZVOUS_INVALID_USERNAME, "not a port token")
         nsa = parts[2]
         name = "".join(ch for ch in parts[3][:MAX_NAME] if ch.isprintable())
-        pid = self.accounts.login(nsa, name, self.now)
+        who = self.account_at(conn.addr[0])
+        if who is not None:   # (the lobby checked its ticket: what the game says of itself does not matter)
+            name = who[1]
+        pid = self.accounts.login(nsa if who is None else ACCOUNT + who[0], name, self.now)
         if pid is None:
             self.info(f"login refused from {conn.addr}: no new accounts now ({len(self.accounts.data['users'])} kept; "
                       f"account {account_tag(nsa)})")
             raise rmc.NexError(rmc.RENDEZVOUS_LIMIT_EXCEEDED, "no new accounts now")
         conn.pid = pid
+        self.accounts.nsa_of[pid] = nsa   # (what the log must not show, whatever the account is kept by)
+        board = getattr(self, "board", None)
+        if who is not None and board is not None:
+            board.signed_in(pid, *who)
         ticket, source_key, _session = self.tickets.issue(pid, SERVER_PID, datetime_now())
         rest = p.read(p.left()) if p.left() else b""
         self.info(f"login: {clean(name)} (account {account_tag(nsa)}, platform {platform}) -> pid {pid}; "

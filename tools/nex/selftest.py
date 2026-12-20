@@ -249,4 +249,7 @@ if __name__ == "__main__":
     failed = test_arenas.run() or failed
     print("---- the GSP leaderboard over HTTP (nex/test_board.py)")
     from . import test_board
-    sys.exit(test_board.run() or failed)
+    failed = test_board.run() or failed
+    print("---- accounts and mastery points (nex/test_mastery.py)")
+    from . import test_mastery
+    sys.exit(test_mastery.run() or failed)
