@@ -289,6 +289,8 @@ pub struct Lobby {
     together: Option<Together>,
     /// Accounts that may not play, until (unix seconds): the tickets they still hold are refused until then.
     barred: HashMap<String, u64>,
+    /// Players who left since the last call: their account, and the internet address they played from.
+    departed: Vec<(String, IpAddr)>,
 }
 
 fn count16(n: usize) -> u16 {
@@ -323,12 +325,18 @@ impl Lobby {
             events: Vec::new(),
             together: None,
             barred: HashMap::new(),
+            departed: Vec::new(),
         }
     }
 
     /// The packets to send since the last call.
     pub fn take_out(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
         std::mem::take(&mut self.out)
+    }
+
+    /// The players who left since the last call: account, and the internet address they played from.
+    pub fn take_departed(&mut self) -> Vec<(String, IpAddr)> {
+        std::mem::take(&mut self.departed)
     }
 
     /// The accounts of the players in the lobby.
@@ -482,6 +490,7 @@ impl Lobby {
         }
         if c.verified {
             self.host_less(c.at.ip());
+            self.departed.push((c.account.clone(), c.at.ip()));
         } else {
             self.pending -= 1;
         }

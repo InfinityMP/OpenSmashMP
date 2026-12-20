@@ -87,6 +87,7 @@ impl Server {
 async fn datagrams(udp: UdpSocket, lobby: Arc<Mutex<Lobby>>, online: Arc<Online>, status: watch::Sender<Status>) {
     let settled = |lobby: &mut Lobby| {
         lobby.take_events().into_iter().for_each(|e| online.happened(e));
+        lobby.take_departed().into_iter().for_each(|(account, from)| online.departed(account, from));
         lobby.take_out()
     };
     let mut sweep = interval(SWEEP);

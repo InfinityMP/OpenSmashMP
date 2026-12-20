@@ -164,7 +164,10 @@ async fn played(
     })?;
     let report = Report::from_body(&data).ok_or(Refused(StatusCode::BAD_REQUEST, "bad data"))?;
     let (id, mode, name) = (report.id.clone(), report.mode, player.name.clone());
-    let answer = shared.results(move |r, now| Ok(r.report(&player.account, &player.name, ip, &report, now)?)).await?;
+    let opponent = shared.online.opponent(&player.account);
+    let answer = shared
+        .results(move |r, now| Ok(r.report(&player.account, &player.name, ip, opponent.as_deref(), &report, now)?))
+        .await?;
     match answer {
         Answer::TooSoon => Err(Refused(StatusCode::TOO_MANY_REQUESTS, "too many reports")),
         Answer::Taken { new, points } => {

@@ -92,21 +92,23 @@ pub struct Match {
 }
 
 impl Match {
-    /// The winner's slot; None for a tie, or a match somebody left.
-    pub fn winner(&self) -> Option<usize> {
+    /// The winner's slot; None for a tie. A match somebody left is won by the other only when `quit_seen`: the server
+    /// saw the one who left drop.
+    pub fn winner(&self, quit_seen: bool) -> Option<usize> {
         match (self.end, self.players[0].place, self.players[1].place) {
             (End::Normal | End::Time, 1, 2) => Some(0),
             (End::Normal | End::Time, 2, 1) => Some(1),
+            (End::Left, _, _) if quit_seen => self.left.map(|l| 1 - l),
             _ => None,
         }
     }
 
-    /// What it is worth to the player in `slot`, before the day's bonus and limits.
-    pub fn points(&self, slot: usize) -> u32 {
+    /// What it is worth to the player in `slot`, before the day's bonus and limits ([`Self::winner`] for `quit_seen`).
+    pub fn points(&self, slot: usize, quit_seen: bool) -> u32 {
         if self.left == Some(slot) {
             return 0;
         }
-        let Some(won) = self.winner() else { return PLAYED };
+        let Some(won) = self.winner(quit_seen) else { return PLAYED };
         let kept = self.players[won].stocks.min(self.stock_start);
         if won == slot {
             PLAYED + WON + WINNER_STOCKS.min(STOCK * kept)
@@ -240,7 +242,14 @@ pub(crate) mod tests {
 
     fn worth(end: &str, left: i8, start: u32, a: Side, b: Side) -> (u32, u32) {
         let m = report(1, result(0, end, left, start, a, b), json!({})).claim.expect("a claim").ended;
-        (m.points(0), m.points(1))
+        (m.points(0, false), m.points(1, false))
+    }
+
+    #[test]
+    fn a_quit_the_server_saw_is_a_win() {
+        let m = report(1, result(0, "left", 1, 3, ("mario", 2, 0), ("fox", 3, 0)), json!({})).claim.unwrap().ended;
+        assert_eq!((m.winner(true), m.points(0, true), m.points(1, true)), (Some(0), 120, 0));
+        assert_eq!((m.winner(false), m.points(0, false)), (None, 50), "not seen: only played");
     }
 
     #[test]

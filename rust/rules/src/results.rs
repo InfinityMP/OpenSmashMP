@@ -11,6 +11,10 @@
 //! more for an account's first win of the day (UTC) with a fighter; but nothing past [`PAIR_A_DAY`] matches a day of the same
 //! two accounts, nothing past [`DAY_POINTS`] points a day, and nothing between two players at one internet address.
 //!
+//! Two exceptions. A player who quits sends no report: the one who stayed wins alone when their game says the other
+//! left and this server saw that player's connection drop within [`QUIT_SEEN`] of the report ([`Results::dropped`]).
+//! And a match gives no points when the game held either player idle during it (`conduct`).
+//!
 //! A report waiting for the other player's is in memory only: a restart in between loses it.
 
 use std::collections::{BTreeMap, HashMap};
@@ -21,7 +25,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::report::{Claim, Match, Mode, Report};
+use crate::report::{Claim, End, Match, Mode, Report};
 
 pub const FIRST_WIN: u32 = 50;
 pub const PAIR_A_DAY: u32 = 5;
@@ -33,6 +37,10 @@ const WAIT_INEXACT: i64 = 60;
 const MAX_WAITING: usize = 20_000;
 /// Seconds between two reports of one account.
 const REPORT_EVERY: i64 = 15;
+/// Seconds between a quitter's drop and the other player's report, either way round, for the quit to count.
+pub const QUIT_SEEN: i64 = 300;
+/// Seconds before a match began that an idle record still counts against it.
+const IDLE_BEFORE: i64 = 120;
 /// Accounts listed, in all and of each fighter; and the seconds a list is kept before it is made again.
 const MAX_TOTAL: u32 = 1000;
 const MAX_OF_FIGHTER: u32 = 100;
@@ -124,10 +132,21 @@ struct Said {
     name: String,
     peer: IpAddr,
     claim: Claim,
+    /// Whom the server last saw this player play against.
+    opponent: Option<String>,
+}
+
+impl Said {
+    /// Whether it says the other player left.
+    fn says_other_left(&self) -> bool {
+        self.claim.ended.end == End::Left && self.claim.ended.left == Some(1 - self.claim.slot)
+    }
 }
 
 struct Waiting {
     since: i64,
+    /// The match's row.
+    row: i64,
     by: Vec<Said>,
 }
 
@@ -136,6 +155,8 @@ pub struct Results {
     waiting: HashMap<(bool, String), Waiting>,
     reported: HashMap<String, i64>,
     board: Option<(i64, String)>,
+    /// Players whose connection dropped: when, and from which address.
+    drops: HashMap<String, (i64, IpAddr)>,
 }
 
 /// What an account is called where anyone can read it.
@@ -164,12 +185,21 @@ impl Results {
             tx.execute_batch(schema)?;
         }
         tx.commit()?;
-        Ok(Results { db, waiting: HashMap::new(), reported: HashMap::new(), board: None })
+        Ok(Results { db, waiting: HashMap::new(), reported: HashMap::new(), board: None, drops: HashMap::new() })
     }
 
     // ---- reports -------------------------------------------------------------------------------
-    /// A report of the signed-in `account`, called `name`, from the address `peer`. `now`: seconds since 1970.
-    pub fn report(&mut self, account: &str, name: &str, peer: IpAddr, r: &Report, now: i64) -> rusqlite::Result<Answer> {
+    /// A report of the signed-in `account`, called `name`, from the address `peer`, who last played against `opponent`
+    /// as far as the server saw. `now`: seconds since 1970.
+    pub fn report(
+        &mut self,
+        account: &str,
+        name: &str,
+        peer: IpAddr,
+        opponent: Option<&str>,
+        r: &Report,
+        now: i64,
+    ) -> rusqlite::Result<Answer> {
         if self.reported.get(account).is_some_and(|last| now - last < REPORT_EVERY) {
             return Ok(Answer::TooSoon);
         }
@@ -178,7 +208,8 @@ impl Results {
             None => Points::None,
             Some(_) if confirmed => Points::Already,
             Some(claim) => {
-                let said = Said { account: account.into(), name: name.into(), peer, claim: claim.clone() };
+                let opponent = opponent.map(String::from);
+                let said = Said { account: account.into(), name: name.into(), peer, claim: claim.clone(), opponent };
                 self.claimed(id, r, said, now)?
             }
         };
@@ -215,7 +246,7 @@ impl Results {
         let wait = if r.exact { WAIT } else { WAIT_INEXACT };
         if self.waiting.get(&key).is_none_or(|w| now - w.since > wait) {
             self.make_room(now);
-            self.waiting.insert(key.clone(), Waiting { since: now, by: Vec::new() });
+            self.waiting.insert(key.clone(), Waiting { since: now, row: id, by: Vec::new() });
         }
         let by = &mut self.waiting.get_mut(&key).expect("just made").by;
         match by.iter().position(|s| s.account == said.account) {
@@ -223,16 +254,54 @@ impl Results {
             None if by.len() == 2 => return Ok(Points::None), // (a third account in a match of two)
             None => by.push(said),
         }
-        let [a, b] = by.as_slice() else { return Ok(Points::Waiting) };
+        let [a, b] = by.as_slice() else {
+            let quitter = by[0].opponent.clone().filter(|_| by[0].says_other_left());
+            let seen =
+                quitter.and_then(|q| self.drops.get(&q).filter(|(at, _)| (now - at).abs() <= QUIT_SEEN).map(|d| (q, d.1)));
+            return match seen {
+                Some((quitter, from)) => self.alone(&key, &quitter, from, now),
+                None => Ok(Points::Waiting),
+            };
+        };
         if a.claim.ended != b.claim.ended || a.claim.slot == b.claim.slot {
             return Ok(Points::Differs);
         }
+        let left = a.claim.ended.left.map(|slot| if a.claim.slot == slot { &a.account } else { &b.account });
+        let quit_seen = left.and_then(|l| self.drops.get(l)).is_some_and(|(at, _)| (now - at).abs() <= QUIT_SEEN);
         let tx = self.db.transaction()?;
-        let points = confirm(&tx, id, a, b, now)?;
+        let points = confirm(&tx, id, a, b, quit_seen, now)?;
         tx.commit()?;
         self.waiting.remove(&key);
         self.board = None;
         Ok(points)
+    }
+
+    /// The one report of `key` counts alone: its player stayed when `quitter`, at the address `from`, dropped.
+    fn alone(&mut self, key: &(bool, String), quitter: &str, from: IpAddr, now: i64) -> rusqlite::Result<Points> {
+        let w = self.waiting.get(key).expect("waiting");
+        let tx = self.db.transaction()?;
+        let points = confirm_alone(&tx, w.row, &w.by[0], quitter, from, now)?;
+        tx.commit()?;
+        self.waiting.remove(key);
+        self.board = None;
+        Ok(points)
+    }
+
+    /// The connection of `account`, from the address `from`, dropped: a match its opponent says it left may count now.
+    /// What came of those it settled.
+    pub fn dropped(&mut self, account: &str, from: IpAddr, now: i64) -> rusqlite::Result<Vec<Points>> {
+        if self.drops.len() > MAX_WAITING {
+            self.drops.retain(|_, (at, _)| now - *at <= QUIT_SEEN);
+        }
+        self.drops.insert(account.to_string(), (now, from));
+        let settled: Vec<(bool, String)> = self
+            .waiting
+            .iter()
+            .filter(|(_, w)| now - w.since <= QUIT_SEEN && w.by.len() == 1)
+            .filter(|(_, w)| w.by[0].says_other_left() && w.by[0].opponent.as_deref() == Some(account))
+            .map(|(k, _)| k.clone())
+            .collect();
+        settled.iter().map(|key| self.alone(key, account, from, now)).collect()
     }
 
     fn make_room(&mut self, now: i64) {
@@ -321,44 +390,96 @@ impl Results {
     }
 }
 
+/// A player of a confirmed match: account, name, slot.
+struct Who<'a>(&'a str, &'a str, usize);
+
 /// Enters a match both games agree on, with what it gives each player.
-fn confirm(tx: &Transaction, id: i64, a: &Said, b: &Said, now: i64) -> rusqlite::Result<Points> {
+fn confirm(tx: &Transaction, id: i64, a: &Said, b: &Said, quit_seen: bool, now: i64) -> rusqlite::Result<Points> {
     let ended = &a.claim.ended;
+    let players = [Who(&a.account, &a.name, a.claim.slot), Who(&b.account, &b.name, b.claim.slot)];
+    enter(tx, id, ended, players, a.peer == b.peer, quit_seen, now)
+}
+
+/// Enters a match only `stayer` reported, which `quitter` (at `from`) left: the server saw it drop.
+fn confirm_alone(
+    tx: &Transaction,
+    id: i64,
+    stayer: &Said,
+    quitter: &str,
+    from: IpAddr,
+    now: i64,
+) -> rusqlite::Result<Points> {
+    let name: Option<String> =
+        tx.query_row("SELECT name FROM accounts WHERE account = ?1", [quitter], |r| r.get(0)).optional()?;
+    let name = name.unwrap_or_else(|| quitter.to_string());
+    let s = &stayer.claim;
+    let players = [Who(&stayer.account, &stayer.name, s.slot), Who(quitter, &name, 1 - s.slot)];
+    enter(tx, id, &s.ended, players, stayer.peer == from, true, now)
+}
+
+fn enter(
+    tx: &Transaction,
+    id: i64,
+    ended: &Match,
+    players: [Who; 2],
+    one_address: bool,
+    quit_seen: bool,
+    now: i64,
+) -> rusqlite::Result<Points> {
     tx.execute(
         "UPDATE matches SET confirmed = 1, ended = ?2, stock_start = ?3 WHERE id = ?1",
         params![id, ended.end.name(), ended.stock_start],
     )?;
-    if a.peer == b.peer {
+    if one_address {
         return Ok(Points::None);
     }
     let day = now.div_euclid(DAY);
+    let [a, b] = &players;
     let met: u32 = tx.query_row(
         "SELECT COUNT(*) FROM results AS mine JOIN results AS theirs ON theirs.match = mine.match AND theirs.account = ?2
          WHERE mine.account = ?1 AND mine.day = ?3",
-        params![a.account, b.account, day],
+        params![a.0, b.0, day],
         |r| r.get(0),
     )?;
-    for said in [a, b] {
-        give(tx, id, said, ended, met < PAIR_A_DAY, day, now)?;
+    // (the game held one of them idle during it: standing still while the clock runs gives nothing)
+    let seconds: i64 = tx.query_row("SELECT seconds FROM matches WHERE id = ?1", [id], |r| r.get(0))?;
+    let idle: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM conduct WHERE account IN (?1, ?2) AND kind = 'idle' AND at >= ?3 AND at <= ?4)",
+        params![a.0, b.0, now - seconds - IDLE_BEFORE, now],
+        |r| r.get(0),
+    )?;
+    let pays = met < PAIR_A_DAY && !idle;
+    for who in &players {
+        give(tx, id, who, ended, pays, quit_seen, day, now)?;
     }
     Ok(Points::Counted)
 }
 
-fn give(tx: &Transaction, id: i64, said: &Said, ended: &Match, pays: bool, day: i64, now: i64) -> rusqlite::Result<()> {
-    let slot = said.claim.slot;
-    let (mine, won) = (&ended.players[slot], ended.winner() == Some(slot));
+#[allow(clippy::too_many_arguments)]
+fn give(
+    tx: &Transaction,
+    id: i64,
+    who: &Who,
+    ended: &Match,
+    pays: bool,
+    quit_seen: bool,
+    day: i64,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let &Who(account, name, slot) = who;
+    let (mine, won) = (&ended.players[slot], ended.winner(quit_seen) == Some(slot));
     tx.execute(
         "INSERT INTO accounts (account, name) VALUES (?1, ?2) ON CONFLICT (account) DO UPDATE SET name = excluded.name",
-        params![said.account, said.name],
+        params![account, name],
     )?;
     let (today, had_first): (u32, bool) = tx.query_row(
         "SELECT COALESCE(SUM(points), 0), COALESCE(MAX(first_win AND fighter = ?3), 0) FROM results
          WHERE account = ?1 AND day = ?2",
-        params![said.account, day, mine.fighter],
+        params![account, day, mine.fighter],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let first_win = pays && won && !had_first;
-    let worth = if pays { ended.points(slot) + if first_win { FIRST_WIN } else { 0 } } else { 0 };
+    let worth = if pays { ended.points(slot, quit_seen) + if first_win { FIRST_WIN } else { 0 } } else { 0 };
     let points = worth.min(DAY_POINTS.saturating_sub(today));
     tx.execute(
         "INSERT INTO results (match, slot, account, day, fighter, stocks, place, won, left_it, points, first_win)
@@ -366,7 +487,7 @@ fn give(tx: &Transaction, id: i64, said: &Said, ended: &Match, pays: bool, day: 
         params![
             id,
             slot as i64,
-            said.account,
+            account,
             day,
             mine.fighter,
             mine.stocks,
@@ -381,7 +502,7 @@ fn give(tx: &Transaction, id: i64, said: &Said, ended: &Match, pays: bool, day: 
         "INSERT INTO totals (account, fighter, points, games, wins, last_at) VALUES (?1, ?2, ?3, 1, ?4, ?5)
          ON CONFLICT (account, fighter) DO UPDATE SET points = points + excluded.points, games = games + 1,
            wins = wins + excluded.wins, last_at = excluded.last_at",
-        params![said.account, mine.fighter, points, won, now],
+        params![account, mine.fighter, points, won, now],
     )?;
     Ok(())
 }
@@ -408,8 +529,11 @@ mod tests {
             Play { r: Results::in_memory().unwrap(), now: DAY0 + 3600 }
         }
         fn say(&mut self, who: &str, at: IpAddr, r: &Report) -> Points {
+            self.say_against(who, at, None, r)
+        }
+        fn say_against(&mut self, who: &str, at: IpAddr, opponent: Option<&str>, r: &Report) -> Points {
             self.r.reported.clear();
-            match self.r.report(who, &who.to_uppercase(), at, r, self.now).unwrap() {
+            match self.r.report(who, &who.to_uppercase(), at, opponent, r, self.now).unwrap() {
                 Answer::Taken { points, .. } => points,
                 Answer::TooSoon => panic!("too soon"),
             }
@@ -474,7 +598,74 @@ mod tests {
         for (who, me) in [("ann", 0), ("bee", 1)] {
             p.say(who, peer(who), &report(1, result(me, "left", 0, 3, A, B), json!({})));
         }
-        assert_eq!((p.total("ann"), p.total("bee")), (0, 50));
+        assert_eq!((p.total("ann"), p.total("bee")), (0, 50), "nobody saw ann drop: bee only played");
+    }
+
+    /// bee's report that ann (slot 0) left, against ann as far as the server saw.
+    fn quit(p: &mut Play, n: u32) -> Points {
+        let r = report(n, result(1, "left", 0, 3, ("mario", 1, 0), ("fox", 2, 0)), json!({}));
+        p.say_against("bee", peer("bee"), Some("ann"), &r)
+    }
+
+    #[test]
+    fn a_quit_the_server_saw_wins_alone() {
+        // dropped first, then reported
+        let mut p = Play::new();
+        p.r.dropped("ann", peer("ann"), p.now).unwrap();
+        p.now += 10;
+        assert_eq!(quit(&mut p, 1), Points::Counted);
+        assert_eq!((p.total("ann"), p.total("bee")), (0, 120 + FIRST_WIN as i64));
+        assert_eq!(p.r.me("ann").unwrap()["fighters"][0]["games"], 1, "the quit is in ann's record");
+        // reported first, then dropped
+        let mut p = Play::new();
+        assert_eq!(quit(&mut p, 1), Points::Waiting);
+        p.now += 20;
+        assert_eq!(p.r.dropped("ann", peer("ann"), p.now).unwrap(), [Points::Counted]);
+        assert_eq!(p.total("bee"), 120 + FIRST_WIN as i64);
+    }
+
+    #[test]
+    fn a_quit_counts_only_as_seen() {
+        let mut p = Play::new();
+        assert_eq!(quit(&mut p, 1), Points::Waiting, "no drop seen");
+        assert_eq!(p.r.dropped("eve", peer("eve"), p.now).unwrap(), [], "somebody else's drop");
+        p.now += QUIT_SEEN + 1;
+        assert_eq!(p.r.dropped("ann", peer("ann"), p.now).unwrap(), [], "too late");
+        let mut p = Play::new();
+        p.r.dropped("ann", peer("ann"), p.now - QUIT_SEEN - 1).unwrap();
+        assert_eq!(quit(&mut p, 1), Points::Waiting, "too long before");
+        let mut p = Play::new();
+        p.r.dropped("ann", peer("bee"), p.now).unwrap();
+        assert_eq!(quit(&mut p, 1), Points::None, "the quitter at the stayer's address");
+        let mut p = Play::new();
+        p.r.dropped("ann", peer("ann"), p.now).unwrap();
+        let mine = report(1, result(1, "left", 1, 3, ("mario", 1, 0), ("fox", 2, 0)), json!({}));
+        assert_eq!(p.say_against("bee", peer("bee"), Some("ann"), &mine), Points::Waiting, "says it left itself");
+    }
+
+    #[test]
+    fn quits_by_the_same_pair_are_limited_too() {
+        let mut p = Play::new();
+        for n in 1..=PAIR_A_DAY + 1 {
+            p.now += 60;
+            p.r.dropped("ann", peer("ann"), p.now).unwrap();
+            assert_eq!(quit(&mut p, n), Points::Counted);
+        }
+        let paid: i64 =
+            p.r.db.query_row("SELECT COUNT(*) FROM results WHERE account = 'bee' AND points > 0", [], |r| r.get(0)).unwrap();
+        assert_eq!(paid, i64::from(PAIR_A_DAY));
+    }
+
+    #[test]
+    fn idle_matches_give_nothing() {
+        let mut p = Play::new();
+        p.r.misbehaved("bee", crate::online::Conduct::Idle, p.now - 30).unwrap();
+        assert_eq!(p.play(1, "ann", "bee"), (Points::Waiting, Points::Counted));
+        assert_eq!((p.total("ann"), p.total("bee")), (0, 0));
+        // an idle record from long before the match is not this match's
+        p.now += 3600;
+        assert_eq!(p.play(2, "ann", "bee"), (Points::Waiting, Points::Counted));
+        assert_eq!(p.total("ann"), 170);
     }
 
     #[test]
@@ -547,7 +738,7 @@ mod tests {
     fn one_report_at_a_time() {
         let mut p = Play::new();
         let r = report(1, result(0, "normal", -1, 3, A, B), json!({}));
-        let mut say = |now| p.r.report("ann", "Ann", peer("ann"), &r, now).unwrap();
+        let mut say = |now| p.r.report("ann", "Ann", peer("ann"), None, &r, now).unwrap();
         assert_eq!(say(DAY0), Answer::Taken { new: true, points: Points::Waiting });
         assert_eq!(say(DAY0 + 14), Answer::TooSoon);
         assert_eq!(say(DAY0 + 15), Answer::Taken { new: false, points: Points::Waiting });

@@ -42,6 +42,10 @@ const RATE: (f64, f64) = (64.0 * 1024.0, 128.0 * 1024.0);
 /// How long two players may still talk after one left their match: the last of it is on its way.
 const STILL_TALK: Duration = Duration::from_secs(30);
 const PAIRS_KEPT: usize = 4096;
+/// How long after two players last talked one is still the other's opponent, for a match report.
+const OPPONENT_FOR: Duration = Duration::from_secs(900);
+/// Who played against whom: each account's last opponent, and when they last talked.
+type Opponents = Arc<Mutex<HashMap<String, (String, Instant)>>>;
 
 pub fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -67,6 +71,10 @@ impl Players {
 
     fn pid_at(&self, ip: u32) -> Option<u64> {
         locked(&self.0).get(&ip).map(|h| h.pid)
+    }
+
+    fn account_at(&self, ip: u32) -> Option<String> {
+        locked(&self.0).get(&ip).map(|h| h.account.clone())
     }
 
     /// A stream of the player at `ip`: when it has to end. None: it has too many.
@@ -108,6 +116,9 @@ pub struct Online {
     players: Arc<Players>,
     lobby: Arc<Mutex<Lobby>>,
     results: Arc<Mutex<Results>>,
+    opponents: Opponents,
+    /// Players whose connection dropped, for the results (which must not be waited for here).
+    drops: tokio::sync::mpsc::UnboundedSender<(String, IpAddr)>,
 }
 
 impl Online {
@@ -127,6 +138,8 @@ impl Online {
         let services = Services::new(players.clone(), results.clone());
         let nex = Hosted::new(&config, Lobbied(players.clone()), Some(Box::new(services))).await?;
         let (service, who) = (nex.service(), players.clone());
+        let opponents = Opponents::default();
+        let met = opponents.clone();
         let mut last = HashMap::new();
         locked(&lobby).set_together(Box::new(move |a, b| {
             let Some((pid, other)) = who.pid_at(a).zip(who.pid_at(b)) else { return false };
@@ -135,12 +148,50 @@ impl Online {
                 if last.len() > PAIRS_KEPT {
                     last.retain(|_, at| now.saturating_duration_since(*at) < STILL_TALK);
                 }
-                last.insert(pair, now);
+                let fresh = last.insert(pair, now).is_none_or(|at| now.saturating_duration_since(at) > STILL_TALK / 6);
+                if let (true, Some(x), Some(y)) = (fresh, who.account_at(a), who.account_at(b)) {
+                    let mut met = locked(&met);
+                    if met.len() > PAIRS_KEPT * 4 {
+                        met.retain(|_, (_, at)| now.saturating_duration_since(*at) < OPPONENT_FOR);
+                    }
+                    met.insert(x.clone(), (y.clone(), now));
+                    met.insert(y, (x, now));
+                }
                 return true;
             }
             last.get(&pair).is_some_and(|at| now.saturating_duration_since(*at) < STILL_TALK)
         }));
-        Ok(Online { nex, players, lobby, results })
+        let (drops, mut dropped) = tokio::sync::mpsc::unbounded_channel::<(String, IpAddr)>();
+        let kept = results.clone();
+        tokio::spawn(async move {
+            while let Some((account, from)) = dropped.recv().await {
+                let kept = kept.clone();
+                let done = tokio::task::spawn_blocking(move || {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                    let settled = locked(&kept).dropped(&account, from, now as i64);
+                    (account, settled)
+                });
+                match done.await {
+                    Ok((account, Ok(settled))) if !settled.is_empty() => {
+                        tracing::info!(quitter = account, matches = settled.len(), "a quit counted for the one who stayed");
+                    }
+                    Ok((_, Err(e))) => tracing::error!("the results: {e}"),
+                    _ => {}
+                }
+            }
+        });
+        Ok(Online { nex, players, lobby, results, opponents, drops })
+    }
+
+    /// A player's connection dropped (it left the lobby), from the internet address `from`.
+    pub fn departed(&self, account: String, from: IpAddr) {
+        let _ = self.drops.send((account, from));
+    }
+
+    /// Whom `account` last played against, if lately.
+    pub fn opponent(&self, account: &str) -> Option<String> {
+        let met = locked(&self.opponents);
+        met.get(account).filter(|(_, at)| at.elapsed() < OPPONENT_FOR).map(|(who, _)| who.clone())
     }
 
     /// Matches and arenas with more than one player in them, and the players in those.

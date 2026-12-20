@@ -171,12 +171,15 @@ out the points, by the rules OpenSmash's client shows on its results screen:
 | Playing the match | 50 |
 | Winning it | 50, and 10 for each stock left (30 at most) |
 | Losing it | 10 for each stock taken (20 at most) |
-| The opponent left | 50; nothing for the player who left |
+| The opponent left | A win, if this server saw them drop; 50 if not. Nothing for the player who left |
 | First win of the day with a fighter | 50 |
 
-Only Quickplay and Battle Arena matches of two players that last a minute or more count. Both games must report the same
-result, each with its own account's ticket. The same two accounts earn points together in 5 matches a day, an account
-earns 2000 points a day at most, and two players at one internet address earn none. Days are UTC.
+Only Quickplay and Battle Arena matches of two players that last a minute or more count, stock or timed. Both games must
+report the same result, each with its own account's ticket. A player who quits sends no report, so the one who stayed
+wins on their own report alone, when their game says the other left and this server saw that player's connection drop
+within 5 minutes of it. A match earns nothing when the game held either player idle during it. The same two accounts
+earn points together in 5 matches a day, an account earns 2000 points a day at most, and two players at one internet
+address earn none. Days are UTC.
 
 - `GET /mastery/me`, with the ticket in `X-OpenSmash-Ticket`: the account's points, games and wins by fighter.
 - `GET /mastery.json`: the accounts with the most points, in all and by fighter. It shows names, never account ids.
