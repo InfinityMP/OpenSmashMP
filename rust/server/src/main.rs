@@ -7,6 +7,7 @@ mod beholder;
 mod net;
 mod online;
 mod pages;
+mod portal;
 mod services;
 mod signin;
 
@@ -41,6 +42,8 @@ Signing in with an Infinity account (off without --signin-bind):
   --identity URL             the Identity Provider (default https://id.infinitymp.dev)
   --also-issuer URL          another public URL of the same Identity Provider (may be given more than once)
   --ticket-minutes N         how long a lobby ticket lasts (default 10)
+  --portal-token-file FILE   the official seats' stats token: with it, the Infinity portal reads GET /seat/v1/lobbies
+                             and GET /seat/v1/players/GAMERTAG on the sign-in listener (needs --signin-bind)
 
 Listing at a Beholder (off without --beholder):
   --beholder URL             the Beholder (e.g. https://beholder.anarqz.dev)
@@ -62,6 +65,7 @@ struct Settings {
     identity: String,
     also: Vec<String>,
     ticket_minutes: u64,
+    portal_token: Option<Vec<u8>>,
     beholder: Option<String>,
     endpoint: Option<String>,
     name: String,
@@ -107,6 +111,7 @@ fn settings(args: impl IntoIterator<Item = String>) -> Result<Settings, String> 
         identity: "https://id.infinitymp.dev".into(),
         also: Vec::new(),
         ticket_minutes: 10,
+        portal_token: None,
         beholder: None,
         endpoint: None,
         name: "OpenSmashMP".into(),
@@ -133,6 +138,7 @@ fn settings(args: impl IntoIterator<Item = String>) -> Result<Settings, String> 
             "--identity" => s.identity = url(&name, &value)?,
             "--also-issuer" => s.also.push(url(&name, &value)?),
             "--ticket-minutes" => s.ticket_minutes = read(&name, &value)?,
+            "--portal-token-file" => s.portal_token = Some(portal::token(&value)?),
             "--beholder" => s.beholder = Some(url(&name, &value)?),
             "--endpoint" => s.endpoint = Some(url(&name, &value)?),
             "--name" => s.name = value,
@@ -145,6 +151,9 @@ fn settings(args: impl IntoIterator<Item = String>) -> Result<Settings, String> 
     s.lobby.secret = key.ok_or("--ticket-secret-file is required: only signed-in players can join")?;
     if s.signin.is_some() && s.audience.is_none() {
         return Err("--signin-bind needs --audience: tokens addressed to this server".into());
+    }
+    if s.portal_token.is_some() && s.signin.is_none() {
+        return Err("--portal-token-file needs --signin-bind: the portal reads on that listener".into());
     }
     if !(1..=60).contains(&s.ticket_minutes) {
         return Err("--ticket-minutes: from 1 to 60".into());
@@ -197,7 +206,12 @@ async fn run() -> Result<(), String> {
             Err(e) => tracing::warn!("the Identity Provider's keys: {e} (asked again when a player signs in)"),
         }
         tracing::info!(%at, audience, "sign-in open (HTTP, this machine only): POST /signin/v1/ticket");
-        beside.spawn(signin::serve(tcp, signin::router(identity.clone(), secret, server.lobby())));
+        let mut router = signin::router(identity.clone(), secret, server.lobby());
+        if let Some(token) = s.portal_token.clone() {
+            router = router.merge(portal::router(token, server.lobby(), server.watch().1));
+            tracing::info!(%at, "the Infinity portal's pages (its token only): GET /seat/v1/lobbies, /seat/v1/players/GAMERTAG");
+        }
+        beside.spawn(signin::serve(tcp, router));
         beside.spawn(signin::recheck(identity, server.lobby()));
     }
     if let (Some(url), Some(endpoint)) = (s.beholder.clone(), s.endpoint.clone()) {

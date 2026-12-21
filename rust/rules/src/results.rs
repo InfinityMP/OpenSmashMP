@@ -333,6 +333,49 @@ impl Results {
         Ok(json!({"region": REGION, "account": public_id(account), "total": total, "fighters": fighters}))
     }
 
+    /// A player's card for the Infinity portal, by gamertag: their points, games and wins in all and with each fighter,
+    /// and their place among those with points (in all, and with that fighter). None: nobody of that name played. No
+    /// account id is in it.
+    pub fn card(&self, name: &str) -> rusqlite::Result<Option<Value>> {
+        let account: Option<(String, String)> = self
+            .db
+            .prepare_cached(
+                "SELECT account, name FROM accounts LEFT JOIN totals USING (account) WHERE name = ?1
+                 GROUP BY account ORDER BY COALESCE(SUM(points), 0) DESC, account LIMIT 1",
+            )?
+            .query_row([name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((account, name)) = account else { return Ok(None) };
+        let (total, games, wins): (i64, i64, i64) = self
+            .db
+            .prepare_cached("SELECT COALESCE(SUM(points), 0), COALESCE(SUM(games), 0), COALESCE(SUM(wins), 0) FROM totals WHERE account = ?1")?
+            .query_row([&account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let (above, of): (i64, i64) = self
+            .db
+            .prepare_cached(
+                "SELECT COUNT(*) FILTER (WHERE n > ?1), COUNT(*) FROM
+                   (SELECT SUM(points) AS n FROM totals GROUP BY account HAVING n > 0)",
+            )?
+            .query_row([total], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut query = self.db.prepare_cached(
+            "SELECT t.fighter, t.points, t.games, t.wins,
+               (SELECT COUNT(*) FROM totals o WHERE o.fighter = t.fighter AND o.points > t.points),
+               (SELECT COUNT(*) FROM totals o WHERE o.fighter = t.fighter AND o.points > 0)
+             FROM totals t WHERE t.account = ?1 ORDER BY t.points DESC, t.games DESC, t.fighter",
+        )?;
+        let fighters = query
+            .query_map([&account], |r| {
+                let points: i64 = r.get(1)?;
+                let place = if points > 0 { r.get::<_, i64>(4)? + 1 } else { 0 };
+                Ok(json!({"fighter": r.get::<_, String>(0)?, "points": points, "games": r.get::<_, i64>(2)?,
+                    "wins": r.get::<_, i64>(3)?, "place": place, "of": r.get::<_, i64>(5)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let place = if total > 0 { above + 1 } else { 0 };
+        Ok(Some(json!({"name": name, "points": total, "games": games, "wins": wins, "place": place, "of": of,
+            "fighters": fighters})))
+    }
+
     /// GET /mastery.json: the accounts with the most points, in all and with each fighter. No account id is in it.
     pub fn top(&mut self, now: i64) -> rusqlite::Result<String> {
         if let Some((at, board)) = self.board.as_ref().filter(|(at, _)| now - at < BOARD_EVERY) {
@@ -562,6 +605,22 @@ mod tests {
         assert_eq!((p.total("ann"), p.total("eve")), (170, 0));
         let row = json!({"fighter": "mario", "points": 170, "veteran": 0, "games": 1, "wins": 1, "last_at": p.now});
         assert_eq!(p.r.me("ann").unwrap()["fighters"], json!([row]));
+    }
+
+    #[test]
+    fn a_players_card_by_gamertag() {
+        let mut p = Play::new();
+        assert_eq!(p.r.card("ANN").unwrap(), None, "nobody of that name played");
+        p.play(1, "ann", "bee");
+        let ann = p.r.card("ANN").unwrap().unwrap();
+        assert_eq!((&ann["name"], &ann["points"], &ann["games"], &ann["wins"]), (&json!("ANN"), &json!(170), &json!(1), &json!(1)));
+        assert_eq!((&ann["place"], &ann["of"]), (&json!(1), &json!(2)));
+        assert_eq!(ann["fighters"][0]["fighter"], A.0);
+        assert_eq!((&ann["fighters"][0]["points"], &ann["fighters"][0]["place"]), (&json!(170), &json!(1)));
+        let bee = p.r.card("BEE").unwrap().unwrap();
+        assert_eq!((&bee["points"], &bee["wins"], &bee["place"], &bee["of"]), (&json!(60), &json!(0), &json!(2), &json!(2)));
+        assert!(!ann.to_string().contains("ann") && ann.get("account").is_none(), "no account id");
+        assert_eq!(p.r.card("ann").unwrap(), None, "the gamertag as it is");
     }
 
     #[test]

@@ -786,6 +786,21 @@ fn matchmaking() {
     assert!(net.lobby.matches.is_empty());
 }
 
+#[test]
+fn what_the_portal_sees() {
+    let mut net = Net::new();
+    let (a, b, c, d) = (net.player(), net.player(), net.player(), net.player());
+    net.ask(&a, 1, 101);
+    net.room(&b, &[&c]);
+    let seen = net.lobby.seen();
+    let room = Shown { kind: "room", state: "waiting", capacity: 8, players: vec!["P2".into(), "P3".into()] };
+    assert_eq!(seen.lobbies, vec![room]);
+    let idle = |n: u16, searching| Idle { account: format!("id{n}"), name: format!("P{n}"), searching };
+    assert_eq!(seen.idle, vec![idle(1, true), idle(4, false)]);
+    assert_eq!((seen.names.len(), seen.names["id3"].as_str()), (4, "P3"));
+    let _ = d;
+}
+
 impl Net {
     fn room_open(&mut self, host: &Game) -> Session {
         let session: Session = rand::random();

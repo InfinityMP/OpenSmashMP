@@ -123,6 +123,25 @@ The game's Online mode has its own bucket in NobodyPlaysLonelyNow's NEX server.
   third on, for staff to review. Strikes count within 24 hours and are kept in memory only.
 - `off` does nothing.
 
+### What the Infinity portal reads
+
+With `--portal-token-file FILE` (and `--signin-bind`), the sign-in listener also answers the Infinity portal, which
+puts it in Infinity Launcher: SmashMP's Rooms tab and its players' cards. SmashMP stays off the portal's website.
+Only the portal gets an answer: a request must carry the official seats' stats token (`Authorization: Bearer`) and no
+`CF-Connecting-IP`, which the HTTPS front sets on every request but the portal's. Anything else gets 404.
+
+- `GET /seat/v1/lobbies`: what is being played, by gamertag. `{"at", "players": {"online", "inLobbies",
+  "searching"}, "lobbies": [{"kind", "state", "capacity", "players": [{"name", "players": 1}]}], "idle": [{"name",
+  "searching"}]}`, with 60 lobbies and 32 players each at most. `kind` is `arena` (one a player opened in Battle
+  Arenas), `quickplay` (a Quickplay match) or `room` (a Local Wireless room played online); `state` is `waiting` (it
+  takes players) or `playing`.
+- `GET /seat/v1/players/GAMERTAG`: a player's card. `{"at", "name", "points", "games", "wins", "place", "of",
+  "fighters": [{"fighter", "points", "games", "wins", "place", "of"}]}`: their mastery points, games and wins in all
+  and with each fighter, the best first, and their place among the players with points (in all, and with that
+  fighter; 0: none yet). 404 for a gamertag nobody played as.
+
+No room id, room code, account id or address is in either.
+
 ### Listing at a Beholder
 
 With `--beholder https://<beholder> --endpoint https://<this server>`, the server announces itself as game

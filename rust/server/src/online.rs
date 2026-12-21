@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use nex::{Accounts, Admitted, Config, Framing, Handed, Hosted};
 use opensmashmp_lobby::wire::{u16_at, u32_at, GATEWAY};
-use opensmashmp_lobby::{Bucket, Event, Lobby, Seat};
+use opensmashmp_lobby::{Bucket, Event, Lobby, Seat, Shown};
 use opensmashmp_rules::Results;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -199,6 +199,26 @@ impl Online {
         let rooms = self.nex.service().rooms();
         let full = rooms.iter().map(|r| r.players.len()).filter(|n| *n > 1);
         full.fold((0, 0), |(rooms, players), n| (rooms + 1, players + n))
+    }
+
+    /// The Online mode's arenas and matches as the Infinity portal shows them, their players by account (the caller
+    /// puts the gamertags in). An arena someone opened is "arena", one a search opened "quickplay".
+    pub fn shown(&self) -> Vec<Shown> {
+        let rooms = self.nex.service().rooms();
+        rooms
+            .into_iter()
+            .map(|r| Shown {
+                kind: if r.made { "arena" } else { "quickplay" },
+                state: if r.started.is_some() { "playing" } else { "waiting" },
+                capacity: r.session.max_participants.into(),
+                players: r.players.iter().filter_map(|(pid, _)| self.players.account(*pid)).collect(),
+            })
+            .filter(|s| !s.players.is_empty())
+            .collect()
+    }
+
+    pub fn results(&self) -> Arc<Mutex<Results>> {
+        self.results.clone()
     }
 
     /// What the lobby says happened. Called with the lobby still locked: a player who left must not come in after.

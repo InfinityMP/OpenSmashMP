@@ -283,6 +283,34 @@ pub struct Status {
     pub searching: usize,
 }
 
+/// A room or a match as the Infinity portal shows it: its players by gamertag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// "room" (Local Wireless), "quickplay" (a rollback match) or, from the Online mode, "arena".
+    pub kind: &'static str,
+    /// "waiting" (it takes players) or "playing".
+    pub state: &'static str,
+    pub capacity: u32,
+    pub players: Vec<String>,
+}
+
+/// A player of the lobby in no room or match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Idle {
+    pub account: String,
+    pub name: String,
+    pub searching: bool,
+}
+
+/// What [`Lobby::seen`] gives.
+#[derive(Debug, Default)]
+pub struct Seen {
+    pub lobbies: Vec<Shown>,
+    pub idle: Vec<Idle>,
+    /// Every player's gamertag, by account.
+    pub names: HashMap<String, String>,
+}
+
 pub struct Lobby {
     o: Options,
     clients: HashMap<u32, Client>,
@@ -455,6 +483,33 @@ impl Lobby {
             playing: self.rooms.keys().map(|s| self.members(s).len()).filter(|n| *n > 1).sum(),
             searching: self.groups.values().map(|g| g.searching.len()).sum(),
         }
+    }
+
+    /// What the lobby shows the Infinity portal: its rooms and rollback matches, and who is in it, by gamertag. No
+    /// room id, code or address is in it.
+    pub fn seen(&self) -> Seen {
+        let name = |ip: &u32| self.clients.get(ip).map(|c| c.name.clone());
+        let mut seen = Seen::default();
+        for (session, room) in &self.rooms {
+            let players: Vec<String> = self.members(session).iter().filter_map(name).collect();
+            let state = if room.open() { "waiting" } else { "playing" };
+            seen.lobbies.push(Shown { kind: "room", state, capacity: room.info[INFO_MOST].into(), players });
+        }
+        for m in self.matches.values() {
+            let players: Vec<String> = [m.host, m.guest].iter().filter_map(name).collect();
+            seen.lobbies.push(Shown { kind: "quickplay", state: "playing", capacity: 2, players });
+        }
+        let busy: HashSet<u32> =
+            self.rooms.keys().flat_map(|s| self.members(s)).chain(self.matches.values().flat_map(|m| [m.host, m.guest])).collect();
+        let searching: HashSet<u32> = self.groups.values().flat_map(|g| g.searching.iter().copied()).collect();
+        for (ip, c) in self.clients.iter().filter(|(_, c)| c.verified) {
+            seen.names.insert(c.account.clone(), c.name.clone());
+            if !busy.contains(ip) {
+                seen.idle.push(Idle { account: c.account.clone(), name: c.name.clone(), searching: searching.contains(ip) });
+            }
+        }
+        seen.idle.sort_by(|a, b| a.name.cmp(&b.name));
+        seen
     }
 
     // ---- plumbing ------------------------------------------------------------------------------
