@@ -5,6 +5,9 @@
 //! - `GET /mastery/me`, signed in: the account's points, games and wins with each fighter;
 //! - `GET /mastery.json`: the accounts with the most points;
 //! - `GET /status.json`: how many players, rooms and matches.
+//!
+//! Every request counts against its caller for flooding ([`opensmashmp_lobby::flood`]): the ticket's account, else the
+//! address.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -18,13 +21,13 @@ use axum::middleware::{map_response, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
-use opensmashmp_lobby::{ticket, Bucket, Status};
+use opensmashmp_lobby::{ticket, Bucket, Caller, Lobby, Status};
 use opensmashmp_rules::{Answer, Report, Results};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tracing::{error, info};
 
-use crate::online::Online;
+use crate::online::{locked, Online};
 
 const MAX_BODY: usize = 4096;
 /// Signed-in requests a second from one address, and how many at once.
@@ -40,6 +43,7 @@ struct Shared {
     online: Arc<Online>,
     status: watch::Receiver<Status>,
     rates: Mutex<HashMap<IpAddr, Bucket>>,
+    lobby: Arc<Mutex<Lobby>>,
 }
 
 type Server = State<Arc<Shared>>;
@@ -66,8 +70,9 @@ pub fn router(
     results: Arc<Mutex<Results>>,
     status: watch::Receiver<Status>,
     online: Arc<Online>,
+    lobby: Arc<Mutex<Lobby>>,
 ) -> Router {
-    let shared = Shared { secret, results, online, status, rates: Mutex::default() };
+    let shared = Arc::new(Shared { secret, results, online, status, rates: Mutex::default(), lobby });
     let none = || async { Refused(StatusCode::NOT_FOUND, "not found") };
     let method = || async { Refused(StatusCode::METHOD_NOT_ALLOWED, "method not allowed") };
     Router::new()
@@ -78,15 +83,33 @@ pub fn router(
         .fallback(none)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(map_response(with_headers))
-        .layer(axum::middleware::from_fn(whose))
-        .with_state(Arc::new(shared))
+        .layer(axum::middleware::from_fn_with_state(shared.clone(), whose))
+        .with_state(shared)
 }
 
-/// Behind the HTTPS front on this machine, the caller's address is the last one it names.
-async fn whose(Extension(From(ip)): Extension<From>, mut request: Request, next: Next) -> Response {
+/// Behind the HTTPS front on this machine, the caller's address is the last one it names. The request is counted
+/// against its caller, and refused if that one floods.
+async fn whose(State(shared): Server, Extension(From(ip)): Extension<From>, mut request: Request, next: Next) -> Response {
     let named = request.headers().get_all("x-forwarded-for").iter().next_back();
     let named = named.and_then(|v| v.to_str().ok()?.rsplit(',').next()?.trim().parse().ok());
     let ip = named.filter(|_| ip.is_loopback()).unwrap_or(ip);
+    let method = match request.uri().path() {
+        "/match/played" => "http /match/played",
+        "/mastery/me" => "http /mastery/me",
+        "/mastery.json" => "http /mastery.json",
+        "/status.json" => "http /status.json",
+        _ => "http other",
+    };
+    let ticket = request.headers().get("x-opensmash-ticket").map(HeaderValue::as_bytes);
+    let player = ticket.and_then(|t| ticket::check(&shared.secret, Some(t), unix()).ok());
+    let who = match &player {
+        Some(p) => Caller::Player { account: &p.account, name: &p.name, from: ip },
+        None => Caller::Address(ip),
+    };
+    let counted = locked(&shared.lobby).call(who, method, Instant::now());
+    if let Err(why) = counted {
+        return with_headers((StatusCode::TOO_MANY_REQUESTS, body(&json!({"error": why}))).into_response()).await;
+    }
     request.extensions_mut().insert(From(ip));
     next.run(request).await
 }

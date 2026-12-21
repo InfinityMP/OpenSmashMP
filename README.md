@@ -100,6 +100,29 @@ That listener takes identity tokens, so it only listens on this machine: an HTTP
 `CF-Connecting-IP` (or `X-Forwarded-For`) names the caller. The lobby's public port does not answer there. The ticket
 secret is used only by this server, and never leaves it.
 
+### Flooding
+
+Every Infinity game has the same rule for a player who floods its server. Each call a player makes counts in one bucket
+of 300 that refills at 10 calls a second. That covers the lobby's requests, HTTP and sign-in; before sign-in, calls count
+by address. A game's own calls are 1 to 5 a second. A player whose bucket stays empty for 30 seconds is flooding, and the
+episode ends once the bucket is back above 150.
+
+Not counted:
+- The game traffic the relay carries.
+- A datagram that does not prove its sender. A UDP address can be made up, and nobody must get someone else timed out.
+- Calls from this machine.
+
+The game's Online mode has its own bucket in NobodyPlaysLonelyNow's NEX server.
+
+`--flood` says what is done. It defaults to `NEX_FLOOD`'s value, which the Online mode reads too, and else to `watch`.
+- `watch` only logs: `flooding (watch only): would kick`, then `flooding ended`. Each line carries the player id,
+  gamertag, address, seconds, calls, rate and busiest methods.
+- `enforce` refuses the calls over the budget. A player still flooding after 30 seconds is kicked (`flooding: kicked`):
+  out of the lobby, its rooms and its Online streams, with a message that says why and for how long. They are then timed
+  out from the lobby, HTTP and sign-in: 10 minutes for the first strike, 1 hour for the second, and 24 hours from the
+  third on, for staff to review. Strikes count within 24 hours and are kept in memory only.
+- `off` does nothing.
+
 ### Listing at a Beholder
 
 With `--beholder https://<beholder> --endpoint https://<this server>`, the server announces itself as game

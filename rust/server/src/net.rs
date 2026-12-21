@@ -59,7 +59,7 @@ impl Server {
         let (secret, results) = (o.secret.clone(), Arc::new(Mutex::new(results)));
         let lobby = Arc::new(Mutex::new(Lobby::new(o)));
         let online = Arc::new(Online::new(lobby.clone(), results.clone()).await?);
-        let pages = pages::router(secret, results, seen, online.clone());
+        let pages = pages::router(secret, results, seen, online.clone(), lobby.clone());
         Ok(Server { udp, tcp, lobby, online, status, pages })
     }
 

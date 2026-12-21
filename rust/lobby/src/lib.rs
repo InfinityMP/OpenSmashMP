@@ -15,6 +15,7 @@
 //! Not here, though the reference has it: direct connections between players and all that finds a way through their
 //! routers, ssbu-recomp's protocol SU (it has no place for a ticket), and the ban list (bans are the seat server's).
 
+pub mod flood;
 mod online;
 pub mod ticket;
 pub mod wire;
@@ -24,8 +25,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use flood::{Flood, Flooding, Mode};
 pub use online::{Event, Seat, Together};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use wire::*;
 
 /// Version 13.0.5's main module build id, the only game version let in.
@@ -71,6 +73,20 @@ pub struct Options {
     /// How long a search lasts, and how long two players matched have to get together.
     pub search_for: Duration,
     pub match_for: Duration,
+    /// What is done about a player who floods the server ([`flood`]).
+    pub flood: Mode,
+}
+
+/// Who makes a call of the server: a signed-in player, or an address before sign-in.
+#[derive(Debug, Clone, Copy)]
+pub enum Caller<'a> {
+    Player { account: &'a str, name: &'a str, from: IpAddr },
+    Address(IpAddr),
+}
+
+/// What a player kicked for flooding reads (63 bytes at most).
+fn flooded(left: Duration) -> String {
+    format!("too many calls to the server: try again in {}", flood::shown(left))
 }
 
 impl Options {
@@ -91,6 +107,7 @@ impl Options {
             room_timeout: Duration::from_secs(10),
             search_for: Duration::from_secs(120),
             match_for: Duration::from_secs(180),
+            flood: Mode::Watch,
         }
     }
 }
@@ -291,6 +308,7 @@ pub struct Lobby {
     barred: HashMap<String, u64>,
     /// Players who left since the last call: their account, and the internet address they played from.
     departed: Vec<(String, IpAddr)>,
+    flood: Flood,
 }
 
 fn count16(n: usize) -> u16 {
@@ -326,6 +344,7 @@ impl Lobby {
             together: None,
             barred: HashMap::new(),
             departed: Vec::new(),
+            flood: Flood::default(),
         }
     }
 
@@ -348,19 +367,84 @@ impl Lobby {
     /// it was.
     pub fn bar(&mut self, account: &str, until: u64) -> bool {
         self.barred.insert(account.to_string(), until);
+        self.put_out(account, "barred", BARRED)
+    }
+
+    /// `account` may play again (it was given a new sign-in). A timeout for flooding stays.
+    pub fn unbar(&mut self, account: &str) {
+        self.barred.remove(account);
+    }
+
+    /// One call of the server by `who` ([`flood`]): the lobby's own requests, and from beside it HTTP and sign-in.
+    /// Err: refused, with what the caller reads. A call from this machine (the HTTPS front, a health check) is not
+    /// counted.
+    pub fn call(&mut self, who: Caller<'_>, method: &'static str, now: Instant) -> Result<(), String> {
+        let (key, account, name, from) = match who {
+            _ if self.o.flood == Mode::Off => return Ok(()),
+            Caller::Player { account, name, from } => (format!("account {account}"), Some(account), name, from),
+            Caller::Address(ip) if ip.is_loopback() => return Ok(()),
+            Caller::Address(ip) => (format!("ip {ip}"), None, "-", ip),
+        };
+        let enforce = self.o.flood == Mode::Enforce;
+        if let Some(left) = self.flood.timed_out(&key, now).filter(|_| enforce) {
+            return Err(flooded(left));
+        }
+        let player = account.unwrap_or("-");
+        let shown = |e: &flood::Episode| (format!("{:.0}", e.secs), format!("{:.1}", e.per_sec()));
+        match self.flood.call(&key, method, now) {
+            Flooding::No => Ok(()),
+            Flooding::Over if enforce => Err("too many calls to the server: slow down".into()),
+            Flooding::Over => Ok(()),
+            Flooding::Sustained(e) if !enforce => {
+                let ((secs, per_sec), top) = (shown(&e), e.shown_top());
+                warn!(player, gamertag = name, address = %from, secs, calls = e.calls, per_sec, top, "flooding (watch only): would kick");
+                Ok(())
+            }
+            Flooding::Sustained(e) => {
+                let (strike, timeout) = self.flood.kick(&key, now);
+                let ((secs, per_sec), top, mins) = (shown(&e), e.shown_top(), timeout.as_secs() / 60);
+                warn!(player, gamertag = name, address = %from, strike, timeout_mins = mins, secs, calls = e.calls, per_sec, top, "flooding: kicked");
+                let why = flooded(timeout);
+                if let Some(account) = account {
+                    self.put_out(account, "kicked for flooding", &why);
+                }
+                Err(why)
+            }
+            Flooding::Ended(e) => {
+                let ((secs, per_sec), top) = (shown(&e), e.shown_top());
+                info!(player, gamertag = name, address = %from, secs, calls = e.calls, per_sec, top, "flooding ended");
+                Ok(())
+            }
+        }
+    }
+
+    /// Puts `account` out of the lobby, if it is in, telling its game why: its rooms close, and its streams of the
+    /// Online mode end (the [`Event::Left`] it leaves).
+    fn put_out(&mut self, account: &str, log: &str, why: &str) -> bool {
         let Some(ip) = self.by_account.get(account).copied() else { return false };
         let (version, at, nonce) = {
             let c = &self.clients[&ip];
             (c.version, c.at, c.nonce)
         };
-        self.drop_client(ip, "barred");
-        self.reject(version, at, nonce, TICKET, BARRED);
+        self.drop_client(ip, log);
+        self.reject(version, at, nonce, TICKET, why);
         true
     }
 
-    /// `account` may play again (it was given a new sign-in).
-    pub fn unbar(&mut self, account: &str) {
-        self.barred.remove(account);
+    /// The lobby request a player's datagram is, if it is one that is counted: only one that proves it comes from the
+    /// player (its nonce and cookie), and none of the game traffic the relay carries.
+    fn counted(&self, ip: u32, version: u8, kind: u8, p: &[u8]) -> Option<&'static str> {
+        let c = self.clients.get(&ip).filter(|c| c.verified && c.version == version)?;
+        let (nonce, cookie) = (p.len() >= 12 && u64_at(p, 4) == c.nonce, p.len() >= 12 && u64_at(p, 4) == c.cookie);
+        match kind {
+            JOIN if nonce => Some("join"),
+            PING if nonce && p.len() >= PING_SIZE && u64_at(p, 20) == c.cookie => Some("ping"),
+            LEAVE if nonce => Some("leave"),
+            LIST if cookie => Some("list"),
+            ROOMS if cookie => Some("rooms"),
+            MATCH if cookie => Some("match"),
+            _ => None,
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -531,6 +615,19 @@ impl Lobby {
             }
             return;
         }
+        let known = self.by_addr.get(&at).copied();
+        if let Some((ip, method)) = known.and_then(|ip| Some((ip, self.counted(ip, version, kind, p)?))) {
+            let c = &self.clients[&ip];
+            let (account, name) = (c.account.clone(), c.name.clone());
+            let who = Caller::Player { account: &account, name: &name, from: at.ip() };
+            if self.call(who, method, now).is_err() {
+                // (refused, but it is there: it must not time out for that; or kicked, and told)
+                if let Some(c) = self.clients.get_mut(&ip) {
+                    c.seen = now;
+                }
+                return self.flush(now);
+            }
+        }
         if kind == JOIN {
             self.on_join(version, p, at, now);
         } else if let Some(ip) = self.by_addr.get(&at).copied().filter(|ip| self.clients[ip].version == version) {
@@ -613,6 +710,13 @@ impl Lobby {
                 return;
             }
         };
+        let timed_out = self.flood.timed_out(&format!("account {}", player.account), now);
+        if let Some(left) = timed_out.filter(|_| self.o.flood == Mode::Enforce) {
+            if self.gate(at, now) {
+                self.reject(version, at, nonce, TICKET, &flooded(left));
+            }
+            return;
+        }
         let (sim, mods) = match mods {
             Some(m) => (u32_at(p, at_sim), m.to_vec()),
             None => (0, vec![0]),
@@ -1203,6 +1307,7 @@ impl Lobby {
             self.match_over(id, State::Expired, now);
         }
         self.gates.retain(|_, b| b.idle_for(now) <= Duration::from_secs(60));
+        self.flood.sweep(now);
         self.flush(now);
     }
 }

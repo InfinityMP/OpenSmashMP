@@ -1030,3 +1030,105 @@ fn a_bar_ends() {
     net.enter(&mut g);
     assert_eq!(net.lobby.accounts(), ["id1"]);
 }
+
+// ---- flooding ------------------------------------------------------------------------------------
+impl Net {
+    /// `g` sends `per_sec` LISTs a second for `secs`, pinging and swept every second as a game is. Whether it was told
+    /// why it is put out, and when (seconds from the start).
+    fn flood(&mut self, g: &Game, per_sec: u32, secs: u32, alive: &[&Game]) -> Option<(f64, String)> {
+        let start = self.now;
+        for i in 0..per_sec * secs {
+            self.now += Duration::from_secs_f64(1.0 / f64::from(per_sec));
+            self.send(g, g.packet(LIST).u64(g.cookie).u32(i).done());
+            if i % per_sec == 0 {
+                for x in std::iter::once(g).chain(alive.iter().copied()) {
+                    self.ping(x);
+                }
+                self.lobby.sweep(self.now);
+                self.collect();
+            }
+            if let Some(r) = self.first(g, REJECT) {
+                return Some(((self.now - start).as_secs_f64(), text(&r[13..])));
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn a_games_own_traffic_is_no_flood() {
+    let mut net = Net::new();
+    let (a, b) = (net.player(), net.player());
+    for i in 0..120 * 60 {
+        net.now += Duration::from_micros(8333);
+        net.data_as(&a, a.ip, b.ip, (5, 5), &[1; 300]); // (a match's)
+        if i % 120 == 0 {
+            net.lobby.sweep(net.now);
+            net.ping(&a);
+            net.ping(&b);
+        }
+    }
+    net.pass(1.0, &[&a, &b]);
+    for _ in 0..20 {
+        net.list(&a, b""); // (4 a second)
+    }
+    assert!(!net.lobby.flood.sustained("account id1"));
+    assert_eq!(net.lobby.status().online, 2);
+}
+
+#[test]
+fn a_flood_is_only_watched_by_default() {
+    let mut net = Net::new();
+    let a = net.player();
+    assert_eq!(net.flood(&a, 40, 90, &[]), None, "never put out");
+    assert!(net.lobby.flood.sustained("account id1"), "logged: would kick");
+    assert_eq!(net.lobby.accounts(), ["id1"]);
+}
+
+#[test]
+fn a_flood_enforced_kicks_and_times_out() {
+    let mut net = Net::new();
+    net.lobby.o.flood = Mode::Enforce;
+    let (a, b) = (net.player(), net.player());
+    let (at, why) = net.flood(&a, 40, 90, &[&b]).expect("put out");
+    assert!((35.0..50.0).contains(&at), "after {at} s");
+    assert_eq!(why, "too many calls to the server: try again in 10 min");
+    assert_eq!(net.lobby.accounts(), ["id2"], "the other stays");
+    net.refused(&a, TICKET, "too many calls to the server: try again in 10 min");
+    net.pass(5.0 * 60.0, &[&b]);
+    net.refused(&a, TICKET, "too many calls to the server: try again in 5 min");
+    net.pass(5.0 * 60.0, &[&b]);
+    let mut back = a.clone();
+    net.enter(&mut back);
+    assert_eq!(net.lobby.status().online, 2, "back after 10 min");
+    let (_, why) = net.flood(&back, 40, 90, &[&b]).expect("put out again");
+    assert_eq!(why, "too many calls to the server: try again in 1 h", "strike 2");
+}
+
+#[test]
+fn calls_from_beside_the_lobby_count_with_its_own() {
+    let mut net = Net::new();
+    net.lobby.o.flood = Mode::Enforce;
+    let a = net.player();
+    let who = Caller::Player { account: "id1", name: "P1", from: a.at.ip() };
+    let mut refused = None;
+    for i in 0..60 * 40 {
+        net.now += Duration::from_millis(25);
+        if let Err(why) = net.lobby.call(who, "http /mastery/me", net.now) {
+            refused.get_or_insert((i, why));
+        }
+        if i % 40 == 0 {
+            net.ping(&a);
+        }
+    }
+    let (first, _) = refused.expect("over the budget: refused");
+    assert!((300..500).contains(&first), "the burst is let through: {first}");
+    assert!(net.lobby.accounts().is_empty(), "kicked from the lobby");
+    assert!(net.first(&a, REJECT).is_some(), "and told");
+    let local = Caller::Address([127, 0, 0, 1].into());
+    assert!((0..5000).all(|_| net.lobby.call(local, "http /status.json", net.now).is_ok()), "this machine's");
+    let stranger = Caller::Address([192, 0, 2, 7].into());
+    assert!((0..5000).any(|_| net.lobby.call(stranger, "signin", net.now).is_err()), "by address before sign-in");
+    net.lobby.o.flood = Mode::Off;
+    assert!(net.lobby.call(stranger, "signin", net.now).is_ok());
+}

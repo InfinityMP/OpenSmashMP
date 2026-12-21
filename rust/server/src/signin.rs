@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Router};
 use identity_token::{Claims, TokenError, Verifier};
-use opensmashmp_lobby::{ticket, Bucket, Lobby};
+use opensmashmp_lobby::{ticket, Bucket, Caller, Lobby};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -155,6 +155,15 @@ impl Shared {
         }
         rates.entry(key).or_insert_with(|| Bucket::new(rate, burst, now)).take(now, 1.0)
     }
+
+    /// A sign-in counted against its caller for flooding ([`opensmashmp_lobby::flood`]): before the token is read, its
+    /// address; then its account, which a timeout for flooding keeps from signing in.
+    fn counted(&self, who: Caller<'_>, now: Instant) -> Result<(), Refused> {
+        let Some(lobby) = &self.lobby else { return Ok(()) };
+        locked(lobby)
+            .call(who, "signin", now)
+            .map_err(|_| Refused(StatusCode::TOO_MANY_REQUESTS, "too many calls to the server: try again later"))
+    }
 }
 
 /// An answer that is not a ticket.
@@ -224,6 +233,7 @@ async fn ticket(shared: &Shared, ip: IpAddr, headers: &HeaderMap) -> Result<Valu
     if !shared.allowed(format!("ip {ip}"), PER_ADDRESS, now) {
         return Err(Refused(StatusCode::TOO_MANY_REQUESTS, "too many requests"));
     }
+    shared.counted(Caller::Address(ip), now)?;
     let token = bearer(headers).ok_or(Refused(StatusCode::UNAUTHORIZED, "no identity token"))?;
     let claims = shared.identity.check(token).await.map_err(|e| match e {
         TokenError::UnknownKey if shared.identity.known().keys == 0 => {
@@ -238,6 +248,7 @@ async fn ticket(shared: &Shared, ip: IpAddr, headers: &HeaderMap) -> Result<Valu
     if !shared.allowed(format!("account {account}"), PER_ACCOUNT, now) {
         return Err(Refused(StatusCode::TOO_MANY_REQUESTS, "too many requests"));
     }
+    shared.counted(Caller::Player { account, name: &claims.name, from: ip }, now)?;
     let secs = shared.identity.settings.ticket_secs;
     let (signed, expires) = ticket_for(&shared.secret, account, &claims.name, unix(), secs)
         .ok_or(Refused(StatusCode::FORBIDDEN, "this account cannot play here"))?;

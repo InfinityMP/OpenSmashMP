@@ -30,6 +30,9 @@ opensmashmp --ticket-secret-file FILE [options]
   --db FILE                  the players' results, an SQLite file (default opensmashmp.db)
   --min-client-level N       the lowest online level of a game let in (default 2: OpenSmash 0.6.3's)
   --per-address N            players at most from one internet address (default 8)
+  --flood MODE               a player who floods the server: watch (only logged: \"flooding (watch only): would
+                             kick\", \"flooding ended\"), enforce (refused, kicked and timed out: 10 min, 1 h, then 24 h) or
+                             off; default NEX_FLOOD's value (the Online mode's, of the same environment), else watch
 
 Signing in with an Infinity account (off without --signin-bind):
   --signin-bind ADDRESS:PORT where POST /signin/v1/ticket turns an identity token into a lobby ticket: on this
@@ -111,6 +114,9 @@ fn settings(args: impl IntoIterator<Item = String>) -> Result<Settings, String> 
         capacity: 1000,
         beholder_key: None,
     };
+    if let Ok(mode) = std::env::var("NEX_FLOOD") {
+        s.lobby.flood = mode.parse().unwrap_or_default();
+    }
     let mut args = args.into_iter();
     while let Some(name) = args.next() {
         let value = args.next().ok_or_else(|| format!("{name}: its value is missing"))?;
@@ -121,6 +127,7 @@ fn settings(args: impl IntoIterator<Item = String>) -> Result<Settings, String> 
             "--db" => s.db = value.into(),
             "--min-client-level" => s.lobby.min_client_level = read(&name, &value)?,
             "--per-address" => s.lobby.per_host = read(&name, &value)?,
+            "--flood" => s.lobby.flood = read(&name, &value)?,
             "--signin-bind" => s.signin = Some(read(&name, &value)?),
             "--audience" => s.audience = Some(url(&name, &value)?),
             "--identity" => s.identity = url(&name, &value)?,
@@ -169,12 +176,13 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), String> {
     let s = settings(std::env::args().skip(1))?;
-    let secret = s.lobby.secret.clone();
+    let (secret, flood) = (s.lobby.secret.clone(), s.lobby.flood);
     let results = Results::open(&s.db).map_err(|e| format!("cannot open {}: {e}", s.db.display()))?;
     let server = net::Server::bind(s.bind, s.port, s.lobby, results)
         .await
         .map_err(|e| format!("cannot listen on {} port {}: {e}", s.bind, s.port))?;
     tracing::info!(at = %server.at(), db = %s.db.display(), "lobby open (UDP), Online mode, results and status (TCP)");
+    tracing::info!(mode = ?flood, "flooding: every caller's calls counted, 300 at once and 10 a second");
     let mut beside = tokio::task::JoinSet::new();
     if let (Some(at), Some(audience)) = (s.signin, s.audience.clone()) {
         let tcp = signin::listen(at).await.map_err(|e| format!("cannot listen for sign-ins on {at}: {e}"))?;
@@ -255,6 +263,9 @@ mod tests {
         std::fs::write(&file, b"sixteen bytes...\r\n").unwrap();
         let s = with(&["--port", "5", "--ticket-secret-file", name, "--min-client-level", "3"]).ok().unwrap();
         assert_eq!((s.port, s.lobby.min_client_level, &s.lobby.secret[..]), (5, 3, &b"sixteen bytes..."[..]));
+        let s = with(&["--ticket-secret-file", name, "--flood", "enforce"]).ok().unwrap();
+        assert_eq!(s.lobby.flood, opensmashmp_lobby::flood::Mode::Enforce);
+        assert!(with(&["--ticket-secret-file", name, "--flood", "kick"]).is_err());
         for bad in [&["--port"][..], &["--port", "x"], &["--open", "1"]] {
             assert!(with(bad).is_err());
         }
