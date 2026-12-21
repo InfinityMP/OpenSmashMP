@@ -44,6 +44,8 @@ const STILL_TALK: Duration = Duration::from_secs(30);
 const PAIRS_KEPT: usize = 4096;
 /// How long after two players last talked one is still the other's opponent, for a match report.
 const OPPONENT_FOR: Duration = Duration::from_secs(900);
+/// Two players who talked through the relay this lately are playing.
+const TALKED_LATELY: Duration = Duration::from_secs(30);
 /// Who played against whom: each account's last opponent, and when they last talked.
 type Opponents = Arc<Mutex<HashMap<String, (String, Instant)>>>;
 
@@ -215,6 +217,25 @@ impl Online {
             })
             .filter(|s| !s.players.is_empty())
             .collect()
+    }
+
+    /// The Online mode's matches under way: started, with two or more players the lobby knows, two of whom talked
+    /// through the relay lately. Each: its room's id and when it started (one match of the room), its kind, and its
+    /// players' accounts, in the room's order.
+    pub fn under_way(&self) -> Vec<((u32, u64), &'static str, Vec<String>)> {
+        let started: Vec<_> = (self.nex.service().rooms().into_iter())
+            .filter_map(|r| {
+                let at = r.started?;
+                let players: Vec<String> = r.players.iter().filter_map(|(pid, _)| self.players.account(*pid)).collect();
+                (players.len() >= 2).then(|| ((r.session.id, at), if r.made { "arena" } else { "quickplay" }, players))
+            })
+            .collect();
+        // (no other lock held while this one is)
+        let met = locked(&self.opponents);
+        let talked = |a: &String, all: &[String]| {
+            met.get(a).is_some_and(|(b, at)| at.elapsed() < TALKED_LATELY && all.contains(b))
+        };
+        started.into_iter().filter(|(_, _, players)| players.iter().any(|a| talked(a, players))).collect()
     }
 
     pub fn results(&self) -> Arc<Mutex<Results>> {

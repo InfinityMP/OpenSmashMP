@@ -2,7 +2,8 @@
 //! What the Infinity portal reads, on the sign-in listener (this machine only, behind the HTTPS front):
 //!
 //! - `GET /seat/v1/lobbies`: the rooms, arenas and matches being played, and who is in none, by gamertag;
-//! - `GET /seat/v1/players/{gamertag}`: a player's card, their mastery points in all and with each fighter.
+//! - `GET /seat/v1/players/{gamertag}`: a player's card, their mastery points in all and with each fighter;
+//! - `GET /seat/v1/fights?after={id}`: fights under way and ended (see `fights.rs`).
 //!
 //! Only the portal gets an answer: the request carries the seats' stats token (`Authorization: Bearer`), and no
 //! `CF-Connecting-IP`, which the HTTPS front sets on every request but the portal's. No room id, code, account id or
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -21,6 +22,7 @@ use opensmashmp_lobby::{Lobby, Shown};
 use serde_json::{json, Value};
 use tracing::error;
 
+use crate::fights::Fights;
 use crate::online::{locked, Online};
 
 /// What the portal shows at most: lobbies, and players in one.
@@ -35,6 +37,7 @@ struct Shared {
     token: Vec<u8>,
     lobby: Arc<Mutex<Lobby>>,
     online: Arc<Online>,
+    fights: Arc<Fights>,
 }
 
 type Server = State<Arc<Shared>>;
@@ -59,11 +62,12 @@ pub fn token(file: &str) -> Result<Vec<u8>, String> {
     Ok(token)
 }
 
-pub fn router(token: Vec<u8>, lobby: Arc<Mutex<Lobby>>, online: Arc<Online>) -> Router {
-    let shared = Arc::new(Shared { token, lobby, online });
+pub fn router(token: Vec<u8>, lobby: Arc<Mutex<Lobby>>, online: Arc<Online>, fights: Arc<Fights>) -> Router {
+    let shared = Arc::new(Shared { token, lobby, online, fights });
     Router::new()
         .route("/seat/v1/lobbies", get(lobbies))
         .route("/seat/v1/players/:name", get(player))
+        .route("/seat/v1/fights", get(fight_events))
         .layer(axum::middleware::from_fn_with_state(shared.clone(), only_the_portal))
         .with_state(shared)
 }
@@ -126,6 +130,15 @@ async fn lobbies(State(shared): Server) -> Response {
     answer(StatusCode::OK, &lobbies_json(seen, online, unix_ms()))
 }
 
+/// `after=N` of a query, if it is there and a number.
+fn after(query: Option<&str>) -> Option<u64> {
+    query?.split('&').find_map(|pair| pair.strip_prefix("after=")?.parse().ok())
+}
+
+async fn fight_events(State(shared): Server, uri: Uri) -> Response {
+    answer(StatusCode::OK, &shared.fights.page(after(uri.query())))
+}
+
 async fn player(State(shared): Server, Path(name): Path<String>) -> Response {
     if name.is_empty() || name.len() > MAX_NAME {
         return refused(StatusCode::NOT_FOUND, "no such player");
@@ -168,6 +181,15 @@ mod tests {
         assert!(from_the_portal(&token, &h));
         h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.9"));
         assert!(!from_the_portal(&token, &h), "anybody else, through the HTTPS front");
+    }
+
+    #[test]
+    fn after_of_the_query() {
+        assert_eq!(after(None), None);
+        assert_eq!(after(Some("after=42")), Some(42));
+        assert_eq!(after(Some("x=1&after=7")), Some(7));
+        assert_eq!(after(Some("after=-1")), None);
+        assert_eq!(after(Some("after=")), None);
     }
 
     #[test]

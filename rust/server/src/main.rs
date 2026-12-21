@@ -4,6 +4,7 @@
 //! players' results over HTTP.
 
 mod beholder;
+mod fights;
 mod net;
 mod online;
 mod pages;
@@ -42,8 +43,9 @@ Signing in with an Infinity account (off without --signin-bind):
   --identity URL             the Identity Provider (default https://id.infinitymp.dev)
   --also-issuer URL          another public URL of the same Identity Provider (may be given more than once)
   --ticket-minutes N         how long a lobby ticket lasts (default 10)
-  --portal-token-file FILE   the official seats' stats token: with it, the Infinity portal reads GET /seat/v1/lobbies
-                             and GET /seat/v1/players/GAMERTAG on the sign-in listener (needs --signin-bind)
+  --portal-token-file FILE   the official seats' stats token: with it, the Infinity portal reads GET /seat/v1/lobbies,
+                             GET /seat/v1/players/GAMERTAG and GET /seat/v1/fights on the sign-in listener (needs
+                             --signin-bind)
 
 Listing at a Beholder (off without --beholder):
   --beholder URL             the Beholder (e.g. https://beholder.anarqz.dev)
@@ -208,8 +210,11 @@ async fn run() -> Result<(), String> {
         tracing::info!(%at, audience, "sign-in open (HTTP, this machine only): POST /signin/v1/ticket");
         let mut router = signin::router(identity.clone(), secret, server.lobby());
         if let Some(token) = s.portal_token.clone() {
-            router = router.merge(portal::router(token, server.lobby(), server.watch().1));
-            tracing::info!(%at, "the Infinity portal's pages (its token only): GET /seat/v1/lobbies, /seat/v1/players/GAMERTAG");
+            let fights = Arc::new(fights::Fights::default());
+            beside.spawn(fights.clone().keep(server.lobby(), server.watch().1));
+            router = router.merge(portal::router(token, server.lobby(), server.watch().1, fights));
+            tracing::info!(%at, "the Infinity portal's pages (its token only): GET /seat/v1/lobbies, \
+                /seat/v1/players/GAMERTAG, /seat/v1/fights");
         }
         beside.spawn(signin::serve(tcp, router));
         beside.spawn(signin::recheck(identity, server.lobby()));

@@ -336,6 +336,8 @@ pub struct Lobby {
     barred: HashMap<String, u64>,
     /// Players who left since the last call: their account, and the internet address they played from.
     departed: Vec<(String, IpAddr)>,
+    /// Quickplay matches whose two games got together since the last call: (account, gamertag), host first.
+    fought: Vec<[(String, String); 2]>,
     flood: Flood,
 }
 
@@ -372,8 +374,15 @@ impl Lobby {
             together: None,
             barred: HashMap::new(),
             departed: Vec::new(),
+            fought: Vec::new(),
             flood: Flood::default(),
         }
+    }
+
+    /// The Quickplay matches whose two games got together (both talk, through the relay or in the host's room) since
+    /// the last call: (account, gamertag) of each, host first. A pairing that fell through is never among them.
+    pub fn take_fought(&mut self) -> Vec<[(String, String); 2]> {
+        std::mem::take(&mut self.fought)
     }
 
     /// The packets to send since the last call.
@@ -384,6 +393,12 @@ impl Lobby {
     /// The players who left since the last call: account, and the internet address they played from.
     pub fn take_departed(&mut self) -> Vec<(String, IpAddr)> {
         std::mem::take(&mut self.departed)
+    }
+
+    /// The gamertag of `account`, if it is in the lobby.
+    pub fn name_of(&self, account: &str) -> Option<String> {
+        let c = self.by_account.get(account).and_then(|ip| self.clients.get(ip))?;
+        c.verified.then(|| c.name.clone())
     }
 
     /// The accounts of the players in the lobby.
@@ -1235,6 +1250,11 @@ impl Lobby {
 
     fn match_over(&mut self, id: u64, state: State, now: Instant) {
         let m = self.matches.remove(&id).expect("a match");
+        if state == State::Together && self.fought.len() < 256 {
+            let who = |ip: u32| (self.clients[&ip].account.clone(), self.clients[&ip].name.clone());
+            let pair = [who(m.host), who(m.guest)];
+            self.fought.push(pair);
+        }
         for ip in [m.host, m.guest] {
             self.search_over(ip, &m, state);
         }

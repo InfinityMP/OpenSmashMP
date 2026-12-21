@@ -780,10 +780,16 @@ fn matchmaking() {
     let session = net.room_open(&a);
     assert_eq!(net.state(&b).unwrap().3, 1); // (the host's room is open)
     net.ldn(&b, a.ip, LM_JOIN, &session);
+    assert!(net.lobby.take_fought().is_empty(), "not together yet");
     net.advertise(&a, &session, &[b.ip]);
     assert_eq!(net.state(&a).unwrap(), (101, 5, 1, 0, b.ip, "P2".into()));
     assert_eq!(net.state(&b).unwrap(), (102, 5, 2, 0, a.ip, "P1".into()));
     assert!(net.lobby.matches.is_empty());
+    let pair = |n: u16| (format!("id{n}"), format!("P{n}"));
+    assert_eq!(net.lobby.take_fought(), [[pair(1), pair(2)]], "together: the host first");
+    assert!(net.lobby.take_fought().is_empty());
+    assert_eq!(net.lobby.name_of("id2").as_deref(), Some("P2"));
+    assert_eq!(net.lobby.name_of("nobody"), None);
 }
 
 #[test]
@@ -834,6 +840,7 @@ fn searches_end() {
     net.ask(&b, 1, 7);
     net.pass(181.0, &[&a, &b]);
     assert_eq!((net.state(&a).unwrap().1, net.state(&b).unwrap().1), (6, 6)); // (they never got together)
+    assert!(net.lobby.take_fought().is_empty(), "pairings that fell through are no fights");
     for _ in 0..40 {
         net.ask(&a, 1, 8);
     }

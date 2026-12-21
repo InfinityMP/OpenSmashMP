@@ -11,5 +11,5 @@ pub mod report;
 pub mod results;
 
 pub use online::Conduct;
-pub use report::{Mode, Report};
-pub use results::{Answer, Points, Results};
+pub use report::{fighter_name, Mode, Report};
+pub use results::{Answer, Fought, Points, Results, Settled};

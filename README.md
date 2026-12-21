@@ -139,8 +139,15 @@ Only the portal gets an answer: a request must carry the official seats' stats t
   "fighters": [{"fighter", "points", "games", "wins", "place", "of"}]}`: their mastery points, games and wins in all
   and with each fighter, the best first, and their place among the players with points (in all, and with that
   fighter; 0: none yet). 404 for a gamertag nobody played as.
+- `GET /seat/v1/fights?after=ID`: fights, for the Infinity Discord bot's pictures. `{"run", "next", "events": [{"id",
+  "fight", "at", "type", "kind", "players", "seconds"}]}`, oldest first, 100 at most an answer, from the last 500 kept
+  in memory. `type` `started` comes once a fight is under way (both games talk through the relay; a pairing that falls
+  through never does), with each player's `name` and `slot`; `ended` once both games' reports settle it (or one did and
+  the server saw the other drop), with each player's `fighter`, `fighterName`, `stocks`, `place`, `won` and `quit`.
+  `fight` ties the two. Only fights of two are settled, so a 3 or 4 player arena gets no `ended`. `run` changes when
+  the server restarts (the ids start again): ask again from 0. Nothing with fewer than two named players.
 
-No room id, room code, account id or address is in either.
+No room id, room code, account id or address is in any of them.
 
 ### Listing at a Beholder
 

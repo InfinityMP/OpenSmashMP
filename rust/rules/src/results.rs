@@ -157,7 +157,34 @@ pub struct Results {
     board: Option<(i64, String)>,
     /// Players whose connection dropped: when, and from which address.
     drops: HashMap<String, (i64, IpAddr)>,
+    /// Matches settled since the last [`Results::take_settled`], with results for their players.
+    settled: Vec<Settled>,
 }
+
+/// A match the games' reports settled, as it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    pub mode: String,
+    pub seconds: i64,
+    /// In slot order.
+    pub players: Vec<Fought>,
+}
+
+/// One player of a settled match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fought {
+    pub account: String,
+    pub name: String,
+    pub slot: usize,
+    pub fighter: String,
+    pub stocks: i64,
+    pub place: i64,
+    pub won: bool,
+    pub quit: bool,
+}
+
+/// Settled matches kept for the taking, at most.
+const SETTLED_KEPT: usize = 256;
 
 /// What an account is called where anyone can read it.
 pub fn public_id(account: &str) -> String {
@@ -185,7 +212,46 @@ impl Results {
             tx.execute_batch(schema)?;
         }
         tx.commit()?;
-        Ok(Results { db, waiting: HashMap::new(), reported: HashMap::new(), board: None, drops: HashMap::new() })
+        let (waiting, reported, drops) = (HashMap::new(), HashMap::new(), HashMap::new());
+        Ok(Results { db, waiting, reported, board: None, drops, settled: Vec::new() })
+    }
+
+    /// The matches settled since the last call (only those with results: not those of one address).
+    pub fn take_settled(&mut self) -> Vec<Settled> {
+        std::mem::take(&mut self.settled)
+    }
+
+    /// Keeps match `id` for [`Results::take_settled`], if it has results.
+    fn note_settled(&mut self, id: i64) -> rusqlite::Result<()> {
+        let (mode, seconds): (String, i64) =
+            self.db.query_row("SELECT mode, seconds FROM matches WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut rows = self.db.prepare_cached(
+            "SELECT r.account, a.name, r.slot, r.fighter, r.stocks, r.place, r.won, r.left_it
+             FROM results AS r JOIN accounts AS a ON a.account = r.account WHERE r.match = ?1 ORDER BY r.slot",
+        )?;
+        let players = rows
+            .query_map([id], |r| {
+                Ok(Fought {
+                    account: r.get(0)?,
+                    name: r.get(1)?,
+                    slot: r.get::<_, i64>(2)? as usize,
+                    fighter: r.get(3)?,
+                    stocks: r.get(4)?,
+                    place: r.get(5)?,
+                    won: r.get(6)?,
+                    quit: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(rows);
+        if players.is_empty() {
+            return Ok(());
+        }
+        if self.settled.len() >= SETTLED_KEPT {
+            self.settled.remove(0); // (nobody takes them: the oldest go)
+        }
+        self.settled.push(Settled { mode, seconds, players });
+        Ok(())
     }
 
     // ---- reports -------------------------------------------------------------------------------
@@ -273,6 +339,7 @@ impl Results {
         tx.commit()?;
         self.waiting.remove(&key);
         self.board = None;
+        self.note_settled(id)?;
         Ok(points)
     }
 
@@ -280,10 +347,11 @@ impl Results {
     fn alone(&mut self, key: &(bool, String), quitter: &str, from: IpAddr, now: i64) -> rusqlite::Result<Points> {
         let w = self.waiting.get(key).expect("waiting");
         let tx = self.db.transaction()?;
-        let points = confirm_alone(&tx, w.row, &w.by[0], quitter, from, now)?;
+        let (row, points) = (w.row, confirm_alone(&tx, w.row, &w.by[0], quitter, from, now)?);
         tx.commit()?;
         self.waiting.remove(key);
         self.board = None;
+        self.note_settled(row)?;
         Ok(points)
     }
 
@@ -621,6 +689,33 @@ mod tests {
         assert_eq!((&bee["points"], &bee["wins"], &bee["place"], &bee["of"]), (&json!(60), &json!(0), &json!(2), &json!(2)));
         assert!(!ann.to_string().contains("ann") && ann.get("account").is_none(), "no account id");
         assert_eq!(p.r.card("ann").unwrap(), None, "the gamertag as it is");
+    }
+
+    #[test]
+    fn settled_matches_are_told() {
+        let mut p = Play::new();
+        p.play(1, "ann", "bee");
+        let s = p.r.take_settled();
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].mode.as_str(), s[0].players.len()), ("quickplay", 2));
+        let (ann, bee) = (&s[0].players[0], &s[0].players[1]);
+        assert_eq!((ann.name.as_str(), ann.slot, ann.fighter.as_str(), ann.won, ann.quit), ("ANN", 0, A.0, true, false));
+        assert_eq!((bee.name.as_str(), bee.slot, bee.won), ("BEE", 1, false));
+        assert!(p.r.take_settled().is_empty());
+        // one address: no results, nothing told
+        let home = peer("home");
+        p.say("cat", home, &report(2, result(0, "normal", -1, 3, A, B), json!({})));
+        p.say("dan", home, &report(2, result(1, "normal", -1, 3, A, B), json!({})));
+        assert!(p.r.take_settled().is_empty());
+        // a quit the server saw
+        let mut p = Play::new();
+        p.r.dropped("ann", peer("ann"), p.now).unwrap();
+        p.now += 10;
+        quit(&mut p, 1);
+        let s = p.r.take_settled();
+        let ann = s[0].players.iter().find(|f| f.account == "ann").unwrap();
+        assert!(ann.quit && !ann.won);
+        assert!(s[0].players.iter().any(|f| f.account == "bee" && f.won));
     }
 
     #[test]
