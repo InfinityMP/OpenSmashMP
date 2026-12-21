@@ -435,8 +435,10 @@ impl Results {
             .query_map([&account], |r| {
                 let points: i64 = r.get(1)?;
                 let place = if points > 0 { r.get::<_, i64>(4)? + 1 } else { 0 };
-                Ok(json!({"fighter": r.get::<_, String>(0)?, "points": points, "games": r.get::<_, i64>(2)?,
-                    "wins": r.get::<_, i64>(3)?, "place": place, "of": r.get::<_, i64>(5)?}))
+                let fighter: String = r.get(0)?;
+                Ok(json!({"fighter": fighter, "fighterName": crate::fighter_name(&fighter), "points": points,
+                    "games": r.get::<_, i64>(2)?, "wins": r.get::<_, i64>(3)?, "place": place,
+                    "of": r.get::<_, i64>(5)?}))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let place = if total > 0 { above + 1 } else { 0 };
@@ -684,6 +686,7 @@ mod tests {
         assert_eq!((&ann["name"], &ann["points"], &ann["games"], &ann["wins"]), (&json!("ANN"), &json!(170), &json!(1), &json!(1)));
         assert_eq!((&ann["place"], &ann["of"]), (&json!(1), &json!(2)));
         assert_eq!(ann["fighters"][0]["fighter"], A.0);
+        assert_eq!(ann["fighters"][0]["fighterName"], "Mario");
         assert_eq!((&ann["fighters"][0]["points"], &ann["fighters"][0]["place"]), (&json!(170), &json!(1)));
         let bee = p.r.card("BEE").unwrap().unwrap();
         assert_eq!((&bee["points"], &bee["wins"], &bee["place"], &bee["of"]), (&json!(60), &json!(0), &json!(2), &json!(2)));

@@ -136,7 +136,7 @@ Only the portal gets an answer: a request must carry the official seats' stats t
   Arenas), `quickplay` (a Quickplay match) or `room` (a Local Wireless room played online); `state` is `waiting` (it
   takes players) or `playing`.
 - `GET /seat/v1/players/GAMERTAG`: a player's card. `{"at", "name", "points", "games", "wins", "place", "of",
-  "fighters": [{"fighter", "points", "games", "wins", "place", "of"}]}`: their mastery points, games and wins in all
+  "fighters": [{"fighter", "fighterName", "points", "games", "wins", "place", "of"}]}`: their mastery points, games and wins in all
   and with each fighter, the best first, and their place among the players with points (in all, and with that
   fighter; 0: none yet). 404 for a gamertag nobody played as.
 - `GET /seat/v1/fights?after=ID`: fights, for the Infinity Discord bot's pictures. `{"run", "next", "events": [{"id",
