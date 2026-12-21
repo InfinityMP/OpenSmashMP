@@ -390,7 +390,7 @@ dependencies = [
 [[package]]
 name = "gateway"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=5a996f66dffc038352562a42e7ff896ad9a71edd#5a996f66dffc038352562a42e7ff896ad9a71edd"
+source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=1e9cb33a29a8f2a52c23806bb1731ca8cfb8ba3c#1e9cb33a29a8f2a52c23806bb1731ca8cfb8ba3c"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -690,7 +690,7 @@ dependencies = [
 [[package]]
 name = "identity-token"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=5a996f66dffc038352562a42e7ff896ad9a71edd#5a996f66dffc038352562a42e7ff896ad9a71edd"
+source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=1e9cb33a29a8f2a52c23806bb1731ca8cfb8ba3c#1e9cb33a29a8f2a52c23806bb1731ca8cfb8ba3c"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -844,7 +844,7 @@ dependencies = [
 [[package]]
 name = "nex"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=5a996f66dffc038352562a42e7ff896ad9a71edd#5a996f66dffc038352562a42e7ff896ad9a71edd"
+source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=1e9cb33a29a8f2a52c23806bb1731ca8cfb8ba3c#1e9cb33a29a8f2a52c23806bb1731ca8cfb8ba3c"
 dependencies = [
  "base64 0.22.1",
  "gateway",
@@ -977,7 +977,7 @@ dependencies = [
 [[package]]
 name = "product"
 version = "0.1.1"
-source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=5a996f66dffc038352562a42e7ff896ad9a71edd#5a996f66dffc038352562a42e7ff896ad9a71edd"
+source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=1e9cb33a29a8f2a52c23806bb1731ca8cfb8ba3c#1e9cb33a29a8f2a52c23806bb1731ca8cfb8ba3c"
 
 [[package]]
 name = "quinn"
@@ -992,7 +992,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.7",
+ "socket2 0.5.10",
  "thiserror",
  "tokio",
  "tracing",
@@ -1030,7 +1030,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.7",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -1497,7 +1497,7 @@ dependencies = [
 [[package]]
 name = "ticket"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=5a996f66dffc038352562a42e7ff896ad9a71edd#5a996f66dffc038352562a42e7ff896ad9a71edd"
+source = "git+https://github.com/InfinityMP/NobodyPlaysLonelyNow?rev=1e9cb33a29a8f2a52c23806bb1731ca8cfb8ba3c#1e9cb33a29a8f2a52c23806bb1731ca8cfb8ba3c"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
