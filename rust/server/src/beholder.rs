@@ -47,8 +47,26 @@ pub struct Listing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Counts {
     players: usize,
+    /// Rooms open: the Local Wireless rooms played online, and every arena, from the moment it opens (one player
+    /// waiting in it is enough). The Discord bot's room alert reads this.
     rooms: usize,
+    /// Of those, the Battle Arenas.
+    arenas: usize,
+    /// Players looking for a Quickplay match now.
+    searching: usize,
     playing: usize,
+}
+
+impl Counts {
+    /// What the lobby and the Online mode count.
+    fn of(s: Status, online: &Online) -> Counts {
+        let shown = online.shown();
+        let arenas = shown.iter().filter(|r| r.kind == "arena").count();
+        // (a Quickplay search of the Online mode waits alone in a room the search opened)
+        let alone = shown.iter().filter(|r| r.kind == "quickplay" && r.state == "waiting" && r.players.len() == 1).count();
+        let (_, online_playing) = online.playing();
+        Counts { players: s.online, rooms: s.rooms + arenas, arenas, searching: s.searching + alone, playing: s.playing + online_playing }
+    }
 }
 
 impl Listing {
@@ -83,7 +101,8 @@ impl Listing {
             "capacity": self.s.capacity,
             "endpoint": self.s.endpoint,
             "identity": self.s.identity,
-            "meta": {"rooms": c.rooms, "playing": c.playing, "lobbyPort": self.s.port},
+            "meta": {"rooms": c.rooms, "arenas": c.arenas, "searching": c.searching, "playing": c.playing,
+                "lobbyPort": self.s.port},
         })
         .to_string();
         let signature = self.key.sign(format!("beholder-v2\nannounce\n{GAME}\n\n{body}").as_bytes());
@@ -99,8 +118,7 @@ impl Listing {
         loop {
             every.tick().await;
             let s = *status.borrow();
-            let (online_rooms, online_playing) = online.playing();
-            let counts = Counts { players: s.online, rooms: s.rooms + online_rooms, playing: s.playing + online_playing };
+            let counts = Counts::of(s, &online);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let (body, signature) = self.signed(counts, now);
             let sent = http
@@ -168,7 +186,7 @@ mod tests {
         assert_eq!(l.id(), again.id(), "the same key from its file");
         assert_eq!(l.id().len(), 43);
 
-        let (body, signature) = l.signed(Counts { players: 3, rooms: 2, playing: 4 }, 1_800_000_000);
+        let (body, signature) = l.signed(Counts { players: 3, rooms: 2, arenas: 1, searching: 1, playing: 4 }, 1_800_000_000);
         let message = format!("beholder-v2\nannounce\nopensmashmp\n\n{body}");
         let public: [u8; 32] = B64URL.decode(l.id()).unwrap().try_into().unwrap();
         let signature: [u8; 64] = B64.decode(signature).unwrap().try_into().unwrap();
@@ -176,6 +194,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!((v["players"].as_u64(), v["meta"]["rooms"].as_u64()), (Some(3), Some(2)));
         assert_eq!((v["meta"]["playing"].as_u64(), v["meta"]["lobbyPort"].as_u64()), (Some(4), Some(39421)));
+        assert_eq!((v["meta"]["arenas"].as_u64(), v["meta"]["searching"].as_u64()), (Some(1), Some(1)));
         assert_eq!(v["endpoint"], "https://opensmashmp.example.net");
 
         std::fs::write(&file, b"short").unwrap();

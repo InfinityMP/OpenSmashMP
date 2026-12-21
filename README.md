@@ -146,9 +146,11 @@ No room id, room code, account id or address is in either.
 
 With `--beholder https://<beholder> --endpoint https://<this server>`, the server announces itself as game
 `opensmashmp` every 30 seconds, signed with its own key (`--beholder-key`, made beside the results the first time). The
-listing's id is logged at start. The announcement carries the players in the lobby and, in `meta`, `rooms`, `playing`
-and `lobbyPort` (the UDP and TCP port the game plays on, at the host of `--endpoint`). `--name`, `--region` and
-`--capacity` say the rest.
+listing's id is logged at start. The announcement carries the players in the lobby and, in `meta`: `rooms` (the rooms
+open: Local Wireless rooms played online and every Battle Arena, from the moment it opens), `arenas` (those arenas),
+`searching` (the players looking for a Quickplay match), `playing` and `lobbyPort` (the UDP and TCP port the game plays
+on, at the host of `--endpoint`). The Infinity Discord bot posts in the game's channel when these go from none to some.
+`--name`, `--region` and `--capacity` say the rest.
 
 ## The reference (Python)
 
