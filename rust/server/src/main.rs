@@ -245,6 +245,7 @@ fn infinity_server(s: &Settings, address: String) -> Result<Arc<infinity::server
         identity: s.identity.clone(),
         beholder: s.beholder.clone().unwrap_or_default(),
         log: infinity::Log::new(|line| tracing::info!("infinity: {line}")),
+        ..Default::default()
     };
     infinity::server::Server::open(config).map(Arc::new)
 }
