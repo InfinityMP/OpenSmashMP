@@ -87,14 +87,14 @@ run it.
 With `--signin-bind 127.0.0.1:39422 --audience https://<this server>`, the server signs players in itself:
 `POST /signin/v1/ticket` with `Authorization: Bearer <identity token>` answers `{"ticket", "expires", "name"}`, a lobby
 ticket for the token's account under its gamertag (`--ticket-minutes`, 10 by default). The token must be addressed to
-this server and signed by the Identity Provider (`--identity`, `https://id.infinitymp.dev` by default, and any
-`--also-issuer`), whose public keys come from its `GET /identity/v1/keys`. A player is kept under their account id, not
-their gamertag. Requests are limited per account and per address.
+this server and signed by the Identity Provider (`--identity`, `https://id.infinitymp.dev` by default). A player is kept
+under their account id, not their gamertag. Requests are limited per account and per address.
 
-A ticket is read only when its player joins the lobby, so every 30 seconds the server asks the Identity Provider about
-the players in the lobby (`POST /identity/v1/seats/check`, with each one's last token). Those it says may not play any
-more (banned, account deleted) are put out of the lobby, and the tickets they still hold are refused until they sign in
-again. Nobody is put out when it can't be reached, or when it says more than half of those asked are gone at once.
+The Infinity SDK checks the token, and every 30 seconds asks the Identity Provider about the players who are here. Those
+it says may not play any more (banned, account deleted) are put out of the lobby, and the tickets they still hold are
+refused until they sign in again. Nobody is put out when it can't be reached, or when it says that nearly everybody is
+gone at once. The provider's public keys are kept beside the server's own key (`beholder.key.network`), so players can
+sign in to a server that starts while the provider is down.
 
 That listener takes identity tokens, so it only listens on this machine: an HTTPS front sends it the requests, and its
 `CF-Connecting-IP` (or `X-Forwarded-For`) names the caller. The lobby's public port does not answer there. The ticket
@@ -152,7 +152,8 @@ No room id, room code, account id or address is in any of them.
 ### Listing at a Beholder
 
 With `--beholder https://<beholder> --endpoint https://<this server>`, the server announces itself as game
-`opensmashmp` every 30 seconds, signed with its own key (`--beholder-key`, made beside the results the first time). The
+`opensmashmp` every 30 seconds, signed with its own key (`--beholder-key`, made beside the results the first time). With
+sign-in on, `--endpoint` and `--audience` are the same URL. The
 listing's id is logged at start. The announcement carries the players in the lobby and, in `meta`: `rooms` (the rooms
 open: Local Wireless rooms played online and every Battle Arena, from the moment it opens), `arenas` (those arenas),
 `searching` (the players looking for a Quickplay match), `playing` and `lobbyPort` (the UDP and TCP port the game plays

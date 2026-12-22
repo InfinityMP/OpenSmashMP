@@ -41,19 +41,20 @@ Signing in with an Infinity account (off without --signin-bind):
                              machine only, behind an HTTPS front (e.g. 127.0.0.1:39422)
   --audience URL             this server as identity tokens address it (required with --signin-bind)
   --identity URL             the Identity Provider (default https://id.infinitymp.dev)
-  --also-issuer URL          another public URL of the same Identity Provider (may be given more than once)
+  --also-issuer URL          (has no effect any more: Infinity's former address is known without it)
   --ticket-minutes N         how long a lobby ticket lasts (default 10)
   --portal-token-file FILE   the official seats' stats token: with it, the Infinity portal reads GET /seat/v1/lobbies,
                              GET /seat/v1/players/GAMERTAG and GET /seat/v1/fights on the sign-in listener (needs
                              --signin-bind)
 
-Listing at a Beholder (off without --beholder):
+Listing at a Beholder (off without --beholder; with --signin-bind, --endpoint and --audience are the same URL):
   --beholder URL             the Beholder (e.g. https://beholder.anarqz.dev)
   --endpoint URL             what players reach: https://host, the host the game plays on (required with --beholder)
   --name TEXT                the server's name there (default OpenSmashMP)
   --region TEXT              its region there (default none)
   --capacity N               players at most, as listed (default 1000)
-  --beholder-key FILE        the listing's key, made the first time (default beholder.key beside --db)
+  --beholder-key FILE        this server's own key, made the first time (default beholder.key beside --db). The network's
+                             public keys are kept beside it, so that players get in while the network is down
 
 RUST_LOG sets what is logged (default info).";
 
@@ -65,7 +66,6 @@ struct Settings {
     signin: Option<SocketAddr>,
     audience: Option<String>,
     identity: String,
-    also: Vec<String>,
     ticket_minutes: u64,
     portal_token: Option<Vec<u8>>,
     beholder: Option<String>,
@@ -111,7 +111,6 @@ fn settings(args: impl IntoIterator<Item = String>) -> Result<Settings, String> 
         signin: None,
         audience: None,
         identity: "https://id.infinitymp.dev".into(),
-        also: Vec::new(),
         ticket_minutes: 10,
         portal_token: None,
         beholder: None,
@@ -138,7 +137,7 @@ fn settings(args: impl IntoIterator<Item = String>) -> Result<Settings, String> 
             "--signin-bind" => s.signin = Some(read(&name, &value)?),
             "--audience" => s.audience = Some(url(&name, &value)?),
             "--identity" => s.identity = url(&name, &value)?,
-            "--also-issuer" => s.also.push(url(&name, &value)?),
+            "--also-issuer" => drop(url(&name, &value)?),
             "--ticket-minutes" => s.ticket_minutes = read(&name, &value)?,
             "--portal-token-file" => s.portal_token = Some(portal::token(&value)?),
             "--beholder" => s.beholder = Some(url(&name, &value)?),
@@ -162,6 +161,9 @@ fn settings(args: impl IntoIterator<Item = String>) -> Result<Settings, String> 
     }
     if s.beholder.is_some() && s.endpoint.is_none() {
         return Err("--beholder needs --endpoint: what players reach".into());
+    }
+    if s.beholder.is_some() && s.signin.is_some() && s.endpoint != s.audience {
+        return Err("--endpoint and --audience: the same URL, which players connect to and their passes name".into());
     }
     Ok(s)
 }
@@ -188,6 +190,10 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let s = settings(std::env::args().skip(1))?;
     let (secret, flood) = (s.lobby.secret.clone(), s.lobby.flood);
+    let infinity = match s.audience.clone().filter(|_| s.signin.is_some()).or(s.endpoint.clone()) {
+        Some(address) if s.signin.is_some() || s.beholder.is_some() => Some(infinity_server(&s, address)?),
+        _ => None,
+    };
     let results = Results::open(&s.db).map_err(|e| format!("cannot open {}: {e}", s.db.display()))?;
     let server = net::Server::bind(s.bind, s.port, s.lobby, results)
         .await
@@ -195,20 +201,11 @@ async fn run() -> Result<(), String> {
     tracing::info!(at = %server.at(), db = %s.db.display(), "lobby open (UDP), Online mode, results and status (TCP)");
     tracing::info!(mode = ?flood, "flooding: every caller's calls counted, 300 at once and 10 a second");
     let mut beside = tokio::task::JoinSet::new();
-    if let (Some(at), Some(audience)) = (s.signin, s.audience.clone()) {
+    if let (Some(at), Some(infinity)) = (s.signin, &infinity) {
         let tcp = signin::listen(at).await.map_err(|e| format!("cannot listen for sign-ins on {at}: {e}"))?;
-        let identity = Arc::new(signin::Identity::new(signin::Settings {
-            identity: s.identity.clone(),
-            also: s.also.clone(),
-            audience: audience.clone(),
-            ticket_secs: s.ticket_minutes * 60,
-        }));
-        match identity.refresh().await {
-            Ok(keys) => tracing::info!(identity = s.identity, keys, "the Identity Provider's keys"),
-            Err(e) => tracing::warn!("the Identity Provider's keys: {e} (asked again when a player signs in)"),
-        }
-        tracing::info!(%at, audience, "sign-in open (HTTP, this machine only): POST /signin/v1/ticket");
-        let mut router = signin::router(identity.clone(), secret, server.lobby());
+        let players = Arc::new(signin::Players::new(infinity.clone(), s.ticket_minutes * 60));
+        tracing::info!(%at, audience = s.audience, identity = s.identity, "sign-in open (HTTP, this machine only): POST /signin/v1/ticket");
+        let mut router = signin::router(players.clone(), secret, server.lobby());
         if let Some(token) = s.portal_token.clone() {
             let fights = Arc::new(fights::Fights::default());
             beside.spawn(fights.clone().keep(server.lobby(), server.watch().1));
@@ -217,32 +214,39 @@ async fn run() -> Result<(), String> {
                 /seat/v1/players/GAMERTAG, /seat/v1/fights");
         }
         beside.spawn(signin::serve(tcp, router));
-        beside.spawn(signin::recheck(identity, server.lobby()));
+        beside.spawn(players.keep(server.lobby()));
     }
-    if let (Some(url), Some(endpoint)) = (s.beholder.clone(), s.endpoint.clone()) {
-        let beside_db = || s.db.parent().unwrap_or(Path::new("")).join("beholder.key");
-        let key = s.beholder_key.clone().unwrap_or_else(beside_db);
-        let listing = beholder::Listing::open(
-            &key,
-            beholder::Settings {
-                url,
-                name: s.name.clone(),
-                region: s.region.clone(),
-                endpoint,
-                identity: s.identity.clone(),
-                capacity: s.capacity,
-                port: server.at().port(),
-            },
-        )?;
-        tracing::info!(id = listing.id(), key = %key.display(), "listed at the Beholder every 30 s");
+    if let (Some(beholder), Some(infinity)) = (&s.beholder, infinity) {
+        let listing = beholder::Settings {
+            name: s.name.clone(),
+            region: s.region.clone(),
+            capacity: s.capacity,
+            port: server.at().port(),
+        };
+        tracing::info!(beholder, endpoint = s.endpoint, "listed every 30 s");
         let (status, online) = server.watch();
-        beside.spawn(listing.keep(status, online));
+        beside.spawn(listing.keep(infinity, status, online));
     }
     tokio::select! {
         () = server.run() => {}
         () = stopped() => tracing::info!("stopped"),
     }
     Ok(())
+}
+
+/// This server as the Infinity network knows it, by the address players connect to.
+fn infinity_server(s: &Settings, address: String) -> Result<Arc<infinity::server::Server>, String> {
+    let beside_db = || s.db.parent().unwrap_or(Path::new("")).join("beholder.key");
+    let config = infinity::server::Config {
+        game: "opensmashmp".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        address,
+        key_file: s.beholder_key.clone().unwrap_or_else(beside_db),
+        identity: s.identity.clone(),
+        beholder: s.beholder.clone().unwrap_or_default(),
+        log: infinity::Log::new(|line| tracing::info!("infinity: {line}")),
+    };
+    infinity::server::Server::open(config).map(Arc::new)
 }
 
 /// Ctrl+C, or a service manager's SIGTERM.
